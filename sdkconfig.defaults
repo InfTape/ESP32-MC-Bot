@@ -1,0 +1,47 @@
+# ── sdkconfig.defaults ─────────────────────────────────────────────────────────
+# 实体硬件（ESP32-S3 N16R8）默认配置
+# QEMU 仿真请叠加：idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.qemu" build
+
+# ── C++ 异常支持 ────────────────────────────────────────────────────────────────
+CONFIG_COMPILER_CXX_EXCEPTIONS=y
+CONFIG_COMPILER_CXX_RTTI=n
+
+# ── PSRAM（N16R8：OPI 8 MB，80 MHz）──────────────────────────────────────────
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+# 超过 16 KB 的 malloc 优先分配到 PSRAM，减少内部堆压力
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+
+# ── Flash（N16R8：16 MB QIO）──────────────────────────────────────────────────
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# ── 任务栈 / 看门狗 ────────────────────────────────────────────────────────────
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
+CONFIG_FREERTOS_HZ=1000
+
+# ── lwIP ───────────────────────────────────────────────────────────────────────
+CONFIG_LWIP_SO_RCVTIMEO=y
+CONFIG_LWIP_SO_SNDTIMEO=y
+CONFIG_LWIP_TCP_MSS=1460
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=5744
+CONFIG_LWIP_TCP_WND_DEFAULT=5744
+
+# ── Minecraft AFK 项目配置 ─────────────────────────────────────────────────────
+# 有 8 MB PSRAM 时帧缓冲上限设为 1 MB
+CONFIG_MC_MAX_FRAME_LENGTH=1048576
+CONFIG_MC_USE_WIFI=y
+CONFIG_MC_HOST="3c3u.org"
+CONFIG_MC_PORT=25565
+CONFIG_MC_USERNAME="aaa111"
+CONFIG_MC_AUTHME_PASSWORD="114515"
+CONFIG_MC_WIFI_SSID="YourSSID"
+CONFIG_MC_WIFI_PASSWORD="YourPassword"
+
+
+# ── 日志 ───────────────────────────────────────────────────────────────────────
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y

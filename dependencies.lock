@@ -1,0 +1,21 @@
+dependencies:
+  espressif/zlib:
+    component_hash: 64ea2fd6754c5a05951f1ddb312ac835cd782e68cb5bd9dfcd1c3a107c8fbfbc
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.3.2
+  idf:
+    source:
+      type: idf
+    version: 5.4.0
+direct_dependencies:
+- espressif/zlib
+- idf
+manifest_hash: d57c94d2039c9e22b9579b542e5ca51bf5bd44433fb8139ec69aceed9d2e4f3c
+target: esp32s3
+version: 2.0.0
