@@ -5,6 +5,7 @@ idf_component_register(
         "network_init.cpp"
         "bot_control.cpp"
         "http_server.cpp"
+        "log_buffer.cpp"
     INCLUDE_DIRS
         "."
     # 网页控制台（NUL 结尾文本，经 _binary_index_html_start 引用）

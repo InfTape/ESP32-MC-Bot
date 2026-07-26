@@ -26,6 +26,7 @@ enum class SendResult {
     SendFailed,     // socket 写入失败
     Busy,           // 动作队列已满（执行中的动作之外最多再排队 1 个）
     NoPosition,     // 尚未从服务器同步到自身坐标
+    NoTarget,       // 3 格内没有可攻击的活体实体
 };
 
 /// 单次步行的总距离上限（格）。上限只是防呆：移动是盲走（无碰撞检测），
@@ -38,6 +39,7 @@ struct Status {
     const char*   action;      // "idle" / "jump" / "walk"
     bool          has_pos;
     double        x, y, z;
+    std::size_t   entities;    // 当前追踪的附近实体数
     std::uint64_t rx_bytes;
     std::uint64_t keepalives;
     std::uint64_t pings;
@@ -74,5 +76,7 @@ SendResult Walk(double dx, double dz);        // 相对位移（+X 东 / +Z 南�
 SendResult UseItem();                         // 右键使用手持物品
 SendResult UseOnBlock(std::int32_t x, std::int32_t y, std::int32_t z,
                       std::int32_t face);     // 对方块右键。face：0下 1上 2北 3南 4西 5东
+SendResult Attack(std::int32_t* entity_id,
+                  double* distance);          // 左键攻击 3 格内最近活体；命中时回填目标信息
 
 } // namespace bot_control

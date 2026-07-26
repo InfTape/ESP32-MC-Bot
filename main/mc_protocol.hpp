@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "freertos/FreeRTOS.h"
@@ -34,6 +35,7 @@ void AppendFloat(Bytes& output, float value);
 // ── 解码工具函数 ──────────────────────────────────────────────────────────────
 
 std::int32_t ReadVarInt(const Bytes& input, std::size_t& offset);
+std::int16_t ReadInt16(const Bytes& input, std::size_t offset);
 std::int32_t ReadInt32(const Bytes& input, std::size_t offset);
 std::int64_t ReadInt64(const Bytes& input, std::size_t offset);
 float        ReadFloat(const Bytes& input, std::size_t offset);
@@ -104,6 +106,19 @@ public:
     /// 服务器会校验触及距离（约 4.5 格），过远会被忽略
     void SendUseItemOn(std::int32_t bx, std::int32_t by, std::int32_t bz, std::int32_t face);
 
+    /// 左键攻击 3 格内最近的活体实体（含挥手动画）。
+    /// 只攻击有「朝向证据」的实体（收到过头部/带转向移动包）——物品、经验球、
+    /// 箭矢永远不发这类包，而原版服务器对攻击它们的处理是直接踢出
+    struct AttackOutcome {
+        bool          found;
+        std::int32_t  entity_id;
+        double        distance;
+    };
+    AttackOutcome AttackNearest();
+
+    /// 当前追踪的实体数量（视距 2 范围内服务器同步的实体）
+    std::size_t EntityCount() const;
+
     /// 掐断 socket，令 Run() 走异常路径退出（由外层重连循环接管）
     void RequestDisconnect() { socket_.Shutdown(); }
 
@@ -134,6 +149,7 @@ private:
     void HandleLogin        (std::int32_t pid, const Bytes& pkt, std::size_t off);
     void HandleConfiguration(std::int32_t pid, const Bytes& pkt, std::size_t off);
     void HandlePlay         (std::int32_t pid, const Bytes& pkt, std::size_t off);
+    bool HandleEntityPacket (std::int32_t pid, const Bytes& pkt, std::size_t off);
 
     TcpSocket     socket_;
     // volatile：Run() 所在任务写、控制任务读（ReadyForChat / HasPosition 门禁）
@@ -147,6 +163,13 @@ private:
     double        x_ = 0.0, y_ = 0.0, z_ = 0.0;
     float         yaw_ = 0.0F, pitch_ = 0.0F;
     std::int32_t  sequence_ = 0;   // 方块交互包的 sequence 计数器
+
+    // 实体追踪（send_mutex_ 内读写）。living = 出现过朝向证据 = 可攻击
+    struct TrackedEntity {
+        double x, y, z;
+        bool   living;
+    };
+    std::unordered_map<std::int32_t, TrackedEntity> entities_;
     // 递归锁：串行化各任务的 socket 写入与位置状态读写
     //（StepMove 等在锁内更新位置后调用 SendPacket 再次进锁）
     SemaphoreHandle_t send_mutex_        = nullptr;

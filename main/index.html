@@ -23,7 +23,9 @@ button{padding:8px 14px;border:0;border-radius:8px;background:var(--accent);colo
 button.warn{background:var(--danger)}
 #msg{min-height:1.2em;color:var(--muted);font-size:13px;margin:10px 0 0;overflow-wrap:anywhere}
 details{color:var(--muted);font-size:13px;margin-top:10px}
-#log{height:180px;overflow-y:auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+#log,#dlog{height:180px;overflow-y:auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+#dlog{height:220px;color:var(--muted)}
+.cardtitle{font-size:13px;color:var(--muted);margin:0 0 8px}
 #log .in{color:var(--muted)}
 #log .err{color:var(--danger)}
 </style>
@@ -37,6 +39,7 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 <dt>目标服务器</dt><dd id="server">–</dd>
 <dt>坐标</dt><dd id="pos">–</dd>
 <dt>当前动作</dt><dd id="act">–</dd>
+<dt>附近实体</dt><dd id="ent">–</dd>
 <dt>设备在线时长</dt><dd id="up">–</dd>
 <dt>接收流量</dt><dd id="rx">–</dd>
 <dt>KeepAlive / Ping</dt><dd id="ka">–</dd>
@@ -60,6 +63,7 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 <input id="dist" value="1" inputmode="decimal" style="max-width:80px" title="步行距离(格)">
 <button onclick="doJump()">跳跃</button>
 <button onclick="doUse()">使用(右键)</button>
+<button onclick="doAttack()">攻击(左键)</button>
 </div>
 <p id="msg"></p>
 <details><summary>访问令牌</summary>
@@ -69,6 +73,14 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 <div class="card">
 <div id="log"></div>
 <div class="row"><input id="cli" placeholder="输入命令，help 查看用法" autocomplete="off" spellcheck="false"><button onclick="submitCli()">执行</button></div>
+</div>
+<div class="card">
+<p class="cardtitle">设备日志（esp_log 实时镜像，2 秒增量拉取）</p>
+<div id="dlog"></div>
+<div class="row">
+<button onclick="toggleDlog()" id="dlogbtn">暂停</button>
+<button onclick="$('dlog').textContent=''">清屏</button>
+</div>
 </div>
 </main>
 <script>
@@ -92,6 +104,7 @@ async function poll(){
     $('server').textContent=s.server;
     $('pos').textContent=s.has_pos?s.pos.map(v=>v.toFixed(1)).join(', '):'未同步';
     $('act').textContent=ACT[s.action]||s.action;
+    $('ent').textContent=s.entities;
     $('up').textContent=fmtUp(s.uptime_s);
     $('rx').textContent=fmtKiB(s.rx_kib);
     $('ka').textContent=s.keepalives+' / '+s.pings;
@@ -112,6 +125,7 @@ async function walk(dir){
 }
 async function doJump(){const s=await post('jump');note(s.ok?'跳跃!':s.error,!s.ok);}
 async function doUse(){const s=await post('use');note(s.ok?'已右键使用手持物品':s.error,!s.ok);}
+async function doAttack(){const s=await post('attack');note(s.ok?('已攻击实体 '+s.target+'（'+s.dist.toFixed(1)+' 格）'):s.error,!s.ok);}
 
 // ── 命令行控制台 ──
 // 解析为 {ep,body}(走 REST)/ {special}(本地命令)/ {err}
@@ -126,7 +140,7 @@ function parseCli(t){
     case 'walk':
       return rest?{ep:'walk',body:rest}:{err:'用法：walk north|south|east|west [距离] 或 walk dx dz'};
     case 'use':return{ep:'use',body:rest};
-    case 'jump':case 'reconnect':
+    case 'jump':case 'attack':case 'reconnect':
       return rest?{err:head+' 不接受参数'}:{ep:head,body:''};
     case 'status':case 'clear':case 'help':
       return rest?{err:head+' 不接受参数'}:{special:head};
@@ -141,6 +155,7 @@ const HELP=[
  'walk <dx> <dz>          相对位移步行（+X 东，+Z 南），总距离 ≤32 格',
  'use                     右键使用手持物品',
  'use <x> <y> <z> [face]  对方块右键，face：0下 1上 2北 3南 4西 5东',
+ 'attack                  左键攻击 3 格内最近的活体',
  'status                  查询状态',
  'reconnect               断线重连',
  'clear / help            清空输出 / 本帮助'
@@ -164,7 +179,8 @@ async function runCli(t){
       const r=await fetch('/status',{headers:headers()});
       const s=await r.json();
       logLine('状态：'+(STATE[s.state]||s.state)+'｜动作：'+(ACT[s.action]||s.action)
-        +'｜坐标：'+(s.has_pos?s.pos.map(v=>v.toFixed(1)).join(', '):'未同步'));
+        +'｜坐标：'+(s.has_pos?s.pos.map(v=>v.toFixed(1)).join(', '):'未同步')
+        +'｜实体：'+s.entities);
       logLine('在线：'+fmtUp(s.uptime_s)+'｜流量：'+fmtKiB(s.rx_kib)
         +'｜KA/Ping：'+s.keepalives+'/'+s.pings
         +'｜堆：'+(s.heap_free/1024).toFixed(0)+' KiB');
@@ -172,7 +188,7 @@ async function runCli(t){
     return;
   }
   const s=await post(p.ep,p.body);
-  if(s.ok)logLine('✓ ok');
+  if(s.ok)logLine('✓ ok'+(s.target!==undefined?'（目标 '+s.target+'，距离 '+s.dist.toFixed(1)+' 格）':''));
   else logLine('✗ '+(s.error||'失败'),'err');
 }
 const hist=[];let hi=0;
@@ -194,6 +210,26 @@ $('cli').addEventListener('keydown',e=>{
   }
 });
 logLine('ESP32-MC-Bot 命令行，输入 help 查看可用命令');
+
+// ── 设备日志面板：增量拉取 /log（游标经 X-Log-Next 响应头传递）──
+let dlogSince=0,dlogPaused=false;
+function toggleDlog(){dlogPaused=!dlogPaused;$('dlogbtn').textContent=dlogPaused?'继续':'暂停';}
+async function pollDlog(){
+  if(dlogPaused)return;
+  try{
+    const r=await fetch('/log?since='+dlogSince,{headers:headers()});
+    if(!r.ok)return;
+    const text=await r.text();
+    dlogSince=parseInt(r.headers.get('X-Log-Next'),10)||dlogSince;
+    if(!text)return;
+    const el=$('dlog');
+    const stick=el.scrollTop+el.clientHeight>=el.scrollHeight-8; // 只有停在底部时才跟随滚动
+    el.textContent+=text;
+    if(el.textContent.length>65536)el.textContent=el.textContent.slice(-49152);
+    if(stick)el.scrollTop=el.scrollHeight;
+  }catch(e){}
+}
+pollDlog();setInterval(pollDlog,2000);
 async function act(ep){
   const text=$('text').value.trim();
   if(!text){note('请输入内容',1);return;}

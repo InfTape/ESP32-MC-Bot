@@ -3,11 +3,13 @@
 // 端点：
 //   GET  /          → 内嵌网页控制台（index.html，编译期打包进固件）
 //   GET  /status    → JSON 运行状态（连接状态 / 堆内存 / 在线时长 / 流量统计）
+//   GET  /log       → 设备日志增量拉取（?since=<游标>，X-Log-Next 响应头带回新游标）
 //   POST /say       → 请求体 = 聊天内容（UTF-8 纯文本，≤256 字节）
 //   POST /cmd       → 请求体 = 指令（开头的 '/' 可有可无，≤256 字节）
 //   POST /jump      → 跳跃一次（原版跳跃曲线，约 0.6 秒）
 //   POST /walk      → 请求体 = "north|south|east|west [距离]" 或 "dx dz"
 //   POST /use       → 空请求体 = 右键使用手持物品；"x y z [face]" = 对方块右键
+//   POST /attack    → 左键攻击 3 格内最近的活体实体
 //   POST /reconnect → 掐断当前连接，约 5 秒后自动重连
 //
 // 鉴权（CONFIG_MC_HTTP_TOKEN 非空时，网页本身除外）：
@@ -23,6 +25,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -32,6 +35,7 @@
 #include "esp_timer.h"
 
 #include "bot_control.hpp"
+#include "log_buffer.hpp"
 
 static const char* TAG = "http_ctl";
 
@@ -113,6 +117,9 @@ static esp_err_t send_action_result(httpd_req_t* req, const bot_control::SendRes
     case bot_control::SendResult::NoPosition:
         return send_json(req, "409 Conflict",
                          "{\"ok\":false,\"error\":\"尚未从服务器同步到坐标，稍后再试\"}");
+    case bot_control::SendResult::NoTarget:
+        return send_json(req, "409 Conflict",
+                         "{\"ok\":false,\"error\":\"3 格内没有可攻击的活体目标\"}");
     case bot_control::SendResult::SendFailed:
     default:
         return send_json(req, "502 Bad Gateway",
@@ -138,12 +145,13 @@ static esp_err_t status_get(httpd_req_t* req)
     char json[640];
     snprintf(json, sizeof(json),
              "{\"ok\":true,\"connected\":%s,\"state\":\"%s\",\"action\":\"%s\","
-             "\"has_pos\":%s,\"pos\":[%.2f,%.2f,%.2f],\"uptime_s\":%lld,"
+             "\"has_pos\":%s,\"pos\":[%.2f,%.2f,%.2f],\"entities\":%u,\"uptime_s\":%lld,"
              "\"heap_free\":%u,\"heap_min\":%u,"
              "\"rx_kib\":%llu,\"keepalives\":%llu,\"pings\":%llu,"
              "\"server\":\"%s:%d\",\"username\":\"%s\"}",
              st.connected ? "true" : "false", st.state, st.action,
-             st.has_pos ? "true" : "false", st.x, st.y, st.z, uptime_s,
+             st.has_pos ? "true" : "false", st.x, st.y, st.z,
+             static_cast<unsigned>(st.entities), uptime_s,
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
              static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT)),
              static_cast<unsigned long long>(st.rx_bytes / 1024ULL),
@@ -151,6 +159,40 @@ static esp_err_t status_get(httpd_req_t* req)
              static_cast<unsigned long long>(st.pings),
              CONFIG_MC_HOST, CONFIG_MC_PORT, CONFIG_MC_USERNAME);
     return send_json(req, "200 OK", json);
+}
+
+static esp_err_t log_get(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    std::uint32_t since = 0;
+    char query[64];
+    char value[16];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "since", value, sizeof(value)) == ESP_OK)
+        since = static_cast<std::uint32_t>(strtoul(value, nullptr, 10));
+
+    // 环形缓冲整段可达 CONFIG_MC_LOG_BUFFER_SIZE，临时缓冲走堆（PSRAM 优先）
+    constexpr std::size_t kCap = CONFIG_MC_LOG_BUFFER_SIZE;
+    char* buf = static_cast<char*>(
+        heap_caps_malloc(kCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (buf == nullptr) buf = static_cast<char*>(malloc(kCap));
+    if (buf == nullptr) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_send(req, "oom", HTTPD_RESP_USE_STRLEN);
+    }
+
+    std::uint32_t next = 0;
+    const std::size_t len = log_buffer_read(since, buf, kCap, &next);
+
+    char next_str[16];
+    snprintf(next_str, sizeof(next_str), "%u", static_cast<unsigned>(next));
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "X-Log-Next", next_str);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    const esp_err_t err = httpd_resp_send(req, buf, static_cast<ssize_t>(len));
+    free(buf);
+    return err;
 }
 
 static esp_err_t text_post(httpd_req_t* req, const bool as_command)
@@ -240,6 +282,23 @@ static esp_err_t use_post(httpd_req_t* req)
     return send_action_result(req, bot_control::UseOnBlock(x, y, z, face));
 }
 
+static esp_err_t attack_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    std::int32_t entity_id = 0;
+    double       distance  = 0.0;
+    const auto result = bot_control::Attack(&entity_id, &distance);
+    if (result != bot_control::SendResult::Ok)
+        return send_action_result(req, result);
+
+    char json[96];
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"target\":%ld,\"dist\":%.2f}",
+             static_cast<long>(entity_id), distance);
+    return send_json(req, "200 OK", json);
+}
+
 static esp_err_t reconnect_post(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
@@ -271,11 +330,13 @@ void http_server_start()
     static const httpd_uri_t kRoutes[] = {
         { .uri = "/",          .method = HTTP_GET,  .handler = index_get,     .user_ctx = nullptr },
         { .uri = "/status",    .method = HTTP_GET,  .handler = status_get,    .user_ctx = nullptr },
+        { .uri = "/log",       .method = HTTP_GET,  .handler = log_get,       .user_ctx = nullptr },
         { .uri = "/say",       .method = HTTP_POST, .handler = say_post,      .user_ctx = nullptr },
         { .uri = "/cmd",       .method = HTTP_POST, .handler = cmd_post,      .user_ctx = nullptr },
         { .uri = "/jump",      .method = HTTP_POST, .handler = jump_post,     .user_ctx = nullptr },
         { .uri = "/walk",      .method = HTTP_POST, .handler = walk_post,     .user_ctx = nullptr },
         { .uri = "/use",       .method = HTTP_POST, .handler = use_post,      .user_ctx = nullptr },
+        { .uri = "/attack",    .method = HTTP_POST, .handler = attack_post,   .user_ctx = nullptr },
         { .uri = "/reconnect", .method = HTTP_POST, .handler = reconnect_post, .user_ctx = nullptr },
     };
     for (const httpd_uri_t& route : kRoutes)

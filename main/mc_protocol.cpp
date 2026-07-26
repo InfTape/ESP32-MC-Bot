@@ -23,6 +23,7 @@
 // ── 标准 C++ ─────────────────────────────────────────────────────────────────
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -97,6 +98,14 @@ void AppendFloat(Bytes& output, const float value)
     std::uint32_t bits = 0;
     std::memcpy(&bits, &value, sizeof(bits));
     AppendInt32(output, static_cast<std::int32_t>(bits));
+}
+
+std::int16_t ReadInt16(const Bytes& input, const std::size_t offset)
+{
+    if (offset > input.size() || input.size() - offset < 2)
+        throw std::runtime_error("truncated Int16");
+    return static_cast<std::int16_t>(
+        (static_cast<std::uint16_t>(input[offset]) << 8U) | input[offset + 1]);
 }
 
 std::int32_t ReadInt32(const Bytes& input, const std::size_t offset)
@@ -190,14 +199,22 @@ namespace ConfigurationServerbound {
     constexpr std::int32_t SelectKnownPacks  = 7;
 }
 namespace PlayClientbound {
+    constexpr std::int32_t AddEntity         = 1;
     constexpr std::int32_t ChunkBatchFinished= 11;
     constexpr std::int32_t ChunkBatchStart   = 12;
     constexpr std::int32_t Disconnect        = 28;
+    constexpr std::int32_t EntityPositionSync= 31;
     constexpr std::int32_t KeepAlive         = 38;
     constexpr std::int32_t Login             = 43;
+    constexpr std::int32_t MoveEntityPos     = 46;
+    constexpr std::int32_t MoveEntityPosRot  = 47;
+    constexpr std::int32_t MoveEntityRot     = 49;
     constexpr std::int32_t Ping              = 54;
     constexpr std::int32_t PlayerPosition    = 65;
+    constexpr std::int32_t RemoveEntities    = 70;
+    constexpr std::int32_t RotateHead        = 76;
     constexpr std::int32_t StartConfiguration= 111;
+    constexpr std::int32_t TeleportEntity    = 118;
 }
 namespace PlayServerbound {
     constexpr std::int32_t AcceptTeleportation= 0;
@@ -205,6 +222,7 @@ namespace PlayServerbound {
     constexpr std::int32_t ChatPacket         = 8;
     constexpr std::int32_t ChunkBatchReceived = 10;
     constexpr std::int32_t ConfigurationAcknowledged = 15;
+    constexpr std::int32_t Interact           = 25;
     constexpr std::int32_t KeepAlive          = 27;
     constexpr std::int32_t MovePlayerPos      = 29;
     constexpr std::int32_t MovePlayerPosRot   = 30;
@@ -630,6 +648,131 @@ void MinecraftConnection::SendUseItemOn(const std::int32_t bx, const std::int32_
              bx, by, bz, face);
 }
 
+// ── 实体追踪与攻击 ───────────────────────────────────────────────────────────
+
+/// 实体相关 clientbound 包的统一入口；返回 true = 已处理。
+/// 视距设为 2（ClientInformation），服务器只同步附近少量实体，映射表很小；
+/// 上限 256 条作熔断，防止异常服务器撑爆内存
+bool MinecraftConnection::HandleEntityPacket(const std::int32_t pid, const Bytes& pkt,
+                                             const std::size_t off)
+{
+    if (pid == PacketId::PlayClientbound::AddEntity) {
+        std::size_t o = off;
+        const std::int32_t eid = ReadVarInt(pkt, o);
+        o += 16;              // UUID
+        ReadVarInt(pkt, o);   // 实体类型（活体判据不依赖类型表，见 living）
+        const double ex = ReadDouble(pkt, o);
+        const double ey = ReadDouble(pkt, o + 8);
+        const double ez = ReadDouble(pkt, o + 16);
+        const MutexGuard guard(send_mutex_);
+        if (entities_.size() < 256 || entities_.count(eid) != 0)
+            entities_[eid] = TrackedEntity{ex, ey, ez, false};
+        return true;
+    }
+
+    if (pid == PacketId::PlayClientbound::EntityPositionSync ||
+        pid == PacketId::PlayClientbound::TeleportEntity) {
+        // 两者同构：eid + 位置 3×double + 速度 3×double + yaw/pitch + …
+        std::size_t o = off;
+        const std::int32_t eid = ReadVarInt(pkt, o);
+        const double ex = ReadDouble(pkt, o);
+        const double ey = ReadDouble(pkt, o + 8);
+        const double ez = ReadDouble(pkt, o + 16);
+        const MutexGuard guard(send_mutex_);
+        const auto it = entities_.find(eid);
+        if (it != entities_.end()) {
+            it->second.x = ex;
+            it->second.y = ey;
+            it->second.z = ez;
+        }
+        return true;
+    }
+
+    if (pid == PacketId::PlayClientbound::MoveEntityPos ||
+        pid == PacketId::PlayClientbound::MoveEntityPosRot) {
+        std::size_t o = off;
+        const std::int32_t eid = ReadVarInt(pkt, o);
+        const double dx = ReadInt16(pkt, o)     / 4096.0;   // 定点：格 × 4096
+        const double dy = ReadInt16(pkt, o + 2) / 4096.0;
+        const double dz = ReadInt16(pkt, o + 4) / 4096.0;
+        const MutexGuard guard(send_mutex_);
+        const auto it = entities_.find(eid);
+        if (it != entities_.end()) {
+            it->second.x += dx;
+            it->second.y += dy;
+            it->second.z += dz;
+            if (pid == PacketId::PlayClientbound::MoveEntityPosRot)
+                it->second.living = true;
+        }
+        return true;
+    }
+
+    if (pid == PacketId::PlayClientbound::MoveEntityRot ||
+        pid == PacketId::PlayClientbound::RotateHead) {
+        std::size_t o = off;
+        const std::int32_t eid = ReadVarInt(pkt, o);
+        const MutexGuard guard(send_mutex_);
+        const auto it = entities_.find(eid);
+        if (it != entities_.end())
+            it->second.living = true;
+        return true;
+    }
+
+    if (pid == PacketId::PlayClientbound::RemoveEntities) {
+        std::size_t o = off;
+        const std::int32_t count = ReadVarInt(pkt, o);
+        const MutexGuard guard(send_mutex_);
+        for (std::int32_t i = 0; i < count; ++i)
+            entities_.erase(ReadVarInt(pkt, o));
+        return true;
+    }
+
+    return false;
+}
+
+MinecraftConnection::AttackOutcome MinecraftConnection::AttackNearest()
+{
+    const MutexGuard guard(send_mutex_);
+    AttackOutcome outcome{false, 0, 0.0};
+    if (!has_position_) return outcome;
+
+    // 原版近战触及距离 3 格（按脚底坐标近似）
+    double best = 3.0 * 3.0;
+    for (const auto& [eid, e] : entities_) {
+        if (!e.living) continue;
+        const double dx = e.x - x_;
+        const double dy = e.y - y_;
+        const double dz = e.z - z_;
+        const double d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 <= best) {
+            best              = d2;
+            outcome.found     = true;
+            outcome.entity_id = eid;
+        }
+    }
+    if (!outcome.found) return outcome;
+    outcome.distance = std::sqrt(best);
+
+    Bytes payload;
+    AppendVarInt(payload, outcome.entity_id);
+    AppendVarInt(payload, 1);   // type = attack
+    payload.push_back(0x00);    // sneaking = false
+    SendPacket(PacketId::PlayServerbound::Interact, payload);
+
+    Bytes swing;
+    AppendVarInt(swing, 0);
+    SendPacket(PacketId::PlayServerbound::Swing, swing);
+    ESP_LOGI(TAG, "[play] attacked entity %" PRId32 " at %.2f blocks",
+             outcome.entity_id, outcome.distance);
+    return outcome;
+}
+
+std::size_t MinecraftConnection::EntityCount() const
+{
+    const MutexGuard guard(send_mutex_);
+    return entities_.size();
+}
+
 // ── 状态处理器 ───────────────────────────────────────────────────────────────
 
 void MinecraftConnection::HandleLogin(const std::int32_t pid, const Bytes& pkt,
@@ -686,6 +829,8 @@ void MinecraftConnection::HandleConfiguration(const std::int32_t pid, const Byte
 void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
                                      std::size_t off)
 {
+    if (HandleEntityPacket(pid, pkt, off)) return;
+
     if (pid == PacketId::PlayClientbound::KeepAlive) {
         const std::int64_t id = ReadInt64(pkt, off);
         SendPacket(PacketId::PlayServerbound::KeepAlive,

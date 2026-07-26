@@ -20,6 +20,7 @@
 #include "mc_protocol.hpp"
 #include "bot_control.hpp"
 #include "http_server.hpp"
+#include "log_buffer.hpp"
 
 static const char* TAG = "main";
 
@@ -99,6 +100,10 @@ extern "C" void app_main(void)
         nvs_err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(nvs_err);
+
+#if CONFIG_MC_HTTP_ENABLE
+    log_buffer_init();   // 尽早挂钩，网络初始化的日志也进网页缓冲
+#endif
 
     bot_control::Init();
 

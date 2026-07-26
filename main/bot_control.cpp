@@ -234,6 +234,26 @@ SendResult UseOnBlock(const std::int32_t x, const std::int32_t y,
     }
 }
 
+SendResult Attack(std::int32_t* entity_id, double* distance)
+{
+    Lock lock(s_mutex);
+    if (s_conn == nullptr)       return SendResult::NotConnected;
+    if (!s_conn->ReadyForChat()) return SendResult::NotInPlay;
+    if (!s_conn->HasPosition())  return SendResult::NoPosition;
+    try {
+        const auto outcome = s_conn->AttackNearest();
+        if (!outcome.found) return SendResult::NoTarget;
+        if (entity_id != nullptr) *entity_id = outcome.entity_id;
+        if (distance  != nullptr) *distance  = outcome.distance;
+        return SendResult::Ok;
+    } catch (const std::exception& e) {
+        ESP_LOGE(TAG, "attack failed: %s", e.what());
+        return SendResult::SendFailed;
+    } catch (...) {
+        return SendResult::SendFailed;
+    }
+}
+
 Status GetStatus()
 {
     Lock lock(s_mutex);
@@ -247,6 +267,7 @@ Status GetStatus()
     status.connected  = true;
     status.state      = s_conn->StateName();
     status.has_pos    = s_conn->GetPosition(&status.x, &status.y, &status.z);
+    status.entities   = s_conn->EntityCount();
     status.rx_bytes   = s_conn->ReceivedWireBytes();
     status.keepalives = s_conn->KeepAliveCount();
     status.pings      = s_conn->PingCount();

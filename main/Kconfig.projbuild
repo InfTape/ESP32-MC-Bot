@@ -77,6 +77,15 @@ menu "Minecraft AFK 配置"
             default 80
             range 1 65535
 
+        config MC_LOG_BUFFER_SIZE
+            int "网页日志环形缓冲区大小（字节）"
+            default 16384
+            range 2048 65536
+            help
+                esp_log 输出的网页副本缓冲。有 PSRAM 时分配在 PSRAM
+                （零内部内存开销），否则占用内部堆。
+                网页控制台的「设备日志」面板经 GET /log 增量拉取。
+
         config MC_HTTP_TOKEN
             string "HTTP 访问令牌（留空 = 不鉴权）"
             default ""
