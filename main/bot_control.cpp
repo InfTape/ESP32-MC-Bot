@@ -293,6 +293,13 @@ int GetChunkColumn(std::uint16_t* out, const int max, std::int32_t* base_y)
     return s_conn->GetColumnStates(out, max, base_y);
 }
 
+bool GetSlabLayer(const std::int32_t world_y, std::uint16_t* out256)
+{
+    Lock lock(s_mutex);
+    if (s_conn == nullptr) return false;
+    return s_conn->GetSlabLayer(world_y, out256);
+}
+
 Status GetStatus()
 {
     Lock lock(s_mutex);

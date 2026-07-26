@@ -101,6 +101,19 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 <div id="ckcol" style="font:12px/1.6 ui-monospace,Menlo,Consolas,monospace;color:var(--muted);max-height:120px;overflow-y:auto"></div>
 </div>
 <div class="card">
+<p class="cardtitle">三维视图（bot 所在区块 · 等距体素渲染，零依赖）</p>
+<canvas id="v3" width="640" height="520" style="display:block;width:100%;margin-top:6px;border:1px solid var(--line);border-radius:8px;background:var(--bg)"></canvas>
+<div class="row">
+<button onclick="v3rot(1)">旋转 ⟳</button>
+<button onclick="v3shift(-8)">Y−8</button>
+<button onclick="v3shift(8)">Y+8</button>
+<button onclick="v3zoom(1.25)">放大</button>
+<button onclick="v3zoom(0.8)">缩小</button>
+<button onclick="v3load()">刷新</button>
+</div>
+<p id="v3info" class="invlabel">未加载</p>
+</div>
+<div class="card">
 <p class="cardtitle">设备日志（esp_log 实时镜像，2 秒增量拉取）</p>
 <div id="dlog"></div>
 <div class="row">
@@ -109,6 +122,7 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 </div>
 </div>
 </main>
+<script src="/blockmap.js"></script>
 <script>
 const $=id=>document.getElementById(id);
 $('token').value=localStorage.getItem('mcbot_token')||'';
@@ -317,6 +331,118 @@ async function pollChunk(){
   }catch(e){}
 }
 pollChunk();setInterval(pollChunk,5000);
+
+// ── 三维视图：等距体素渲染（数据源 /blocks 二进制流,渲染全在浏览器）──
+let v3={rot:0,zoom:1,y0:null,count:24,slab:null,meta:null,bot:null};
+function blockNameOf(state){
+  if(typeof BLOCK_MAP==='undefined')return state===0?'air':'b'+state;
+  let lo=0,hi=BLOCK_MAP.length-1;
+  while(lo<hi){const m=(lo+hi+1)>>1;if(BLOCK_MAP[m][0]<=state)lo=m;else hi=m-1;}
+  return BLOCK_MAP[lo][1];
+}
+function isAirName(n){return n==='air'||n==='cave_air'||n==='void_air';}
+const V3COLORS=[[/grass_block/,'#6aaa40'],[/water/,'#3d6fd0'],[/lava/,'#d96415'],
+ [/leaves|vine|bush|moss/,'#3e7a28'],[/_log|_wood|stem|bamboo/,'#6b4a2b'],
+ [/planks|barrel|chest|crafting|bookshelf/,'#9a7748'],
+ [/^sand$|red_sand|sandstone/,'#dfd6a5'],[/gravel/,'#8a8582'],[/deepslate/,'#4a4a4e'],
+ [/bedrock/,'#2e2e30'],[/dirt|podzol|mud|rooted/,'#7a5638'],
+ [/coal_ore/,'#3b3b3b'],[/iron_ore|raw_iron/,'#c8a882'],[/gold/,'#e8c33a'],
+ [/diamond/,'#59dbd5'],[/emerald/,'#2ecc71'],[/redstone/,'#c0392b'],[/lapis/,'#2e4bc0'],
+ [/copper/,'#c07142'],[/snow|powder/,'#e8eef2'],[/ice/,'#9fc8ef'],[/obsidian/,'#1d1226'],
+ [/glass/,'#cfe4ea'],[/wool|carpet|bed$|concrete|terracotta/,'#b47ab4'],
+ [/torch|lantern|glowstone|shroomlight|sea_lantern/,'#ffd97a'],
+ [/farmland|dirt_path/,'#8a6a3d'],[/netherrack|nylium/,'#7a2e2e'],
+ [/short_grass|tall_grass|fern|flower|poppy|dandelion|sapling|seagrass|kelp/,'#5d9c45'],
+ [/stone|andesite|diorite|granite|tuff|cobble|infested/,'#8d8d8d']];
+const v3colorCache={};
+function colorOf(name){
+  if(v3colorCache[name])return v3colorCache[name];
+  let c=null;
+  for(const p of V3COLORS){if(p[0].test(name)){c=p[1];break;}}
+  if(!c){
+    let h=0;for(let i=0;i<name.length;i++)h=(h*31+name.charCodeAt(i))>>>0;
+    c='hsl('+(h%360)+',35%,55%)';
+  }
+  return v3colorCache[name]=c;
+}
+function v3at(x,y,z){
+  if(x<0||x>15||z<0||z>15||y<0||y>=v3.meta.count)return -1;
+  return v3.slab[y*256+z*16+x];
+}
+function v3visible(){ // 剔除空气与六面被非空气包裹的方块
+  const out=[];
+  for(let y=0;y<v3.meta.count;y++)for(let z=0;z<16;z++)for(let x=0;x<16;x++){
+    const s=v3.slab[y*256+z*16+x];
+    const n=blockNameOf(s);
+    if(isAirName(n))continue;
+    const nb=[v3at(x+1,y,z),v3at(x-1,y,z),v3at(x,y+1,z),v3at(x,y-1,z),v3at(x,y,z+1),v3at(x,y,z-1)];
+    if(nb.every(v=>v>0&&!isAirName(blockNameOf(v))))continue;
+    out.push([x,y,z,n]);
+  }
+  return out;
+}
+function v3render(){
+  if(!v3.slab||!v3.meta)return;
+  const list=v3visible();
+  $('v3info').textContent='区块 ('+v3.meta.cx+', '+v3.meta.cz+') · Y '+v3.meta.y0+'…'
+    +(v3.meta.y0+v3.meta.count-1)+' · 可见 '+list.length+' / 共 '+(v3.meta.count*256)+' 格';
+  const cv=$('v3');
+  const ctx=cv.getContext&&cv.getContext('2d');
+  if(!ctx)return;
+  ctx.clearRect(0,0,cv.width,cv.height);
+  const R=v3.rot&3;
+  const tr=(x,z)=>{switch(R){case 0:return[x,z];case 1:return[z,15-x];case 2:return[15-x,15-z];default:return[15-z,x];}};
+  const w=10*v3.zoom,h=5*v3.zoom,v=8*v3.zoom;
+  const cx=cv.width/2, top=24+v3.meta.count*v;
+  const face=(pts,col,dark)=>{
+    ctx.beginPath();ctx.moveTo(pts[0][0],pts[0][1]);
+    for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i][0],pts[i][1]);
+    ctx.closePath();ctx.fillStyle=col;ctx.fill();
+    if(dark){ctx.fillStyle='rgba(0,0,0,'+dark+')';ctx.fill();}
+  };
+  const items=list.map(b=>{const[rx,rz]=tr(b[0],b[2]);return{rx,rz,y:b[1],n:b[3]};});
+  items.sort((a,b)=>(a.y-b.y)||((a.rx+a.rz)-(b.rx+b.rz)));  // 逐层自下而上,层内由远及近
+  for(const it of items){
+    const sx=cx+(it.rx-it.rz)*w;
+    const sy=top+(it.rx+it.rz)*h-it.y*v;
+    const col=colorOf(it.n);
+    face([[sx,sy],[sx+w,sy+h],[sx,sy+2*h],[sx-w,sy+h]],col,0);            // 顶
+    face([[sx-w,sy+h],[sx,sy+2*h],[sx,sy+2*h+v],[sx-w,sy+h+v]],col,0.28); // 左
+    face([[sx+w,sy+h],[sx,sy+2*h],[sx,sy+2*h+v],[sx+w,sy+h+v]],col,0.45); // 右
+  }
+  // bot 标记:红色线框列
+  if(v3.bot){
+    const bx=((Math.floor(v3.bot[0])%16)+16)%16, bz=((Math.floor(v3.bot[2])%16)+16)%16;
+    const by=Math.floor(v3.bot[1])-v3.meta.y0;
+    if(by>=-1&&by<=v3.meta.count){
+      const[rx,rz]=tr(bx,bz);
+      const sx=cx+(rx-rz)*w, sy=top+(rx+rz)*h-Math.max(0,Math.min(v3.meta.count-1,by))*v;
+      ctx.strokeStyle='#e53935';ctx.lineWidth=2;
+      ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo(sx+w,sy+h);ctx.lineTo(sx,sy+2*h);
+      ctx.lineTo(sx-w,sy+h);ctx.closePath();ctx.stroke();
+      ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo(sx,sy-2*v);ctx.stroke();
+    }
+  }
+}
+async function v3load(){
+  try{
+    const st=await (await fetch('/status',{headers:headers()})).json();
+    if(!st.has_pos){$('v3info').textContent='等待位置同步…';return;}
+    v3.bot=st.pos;
+    if(v3.y0===null)v3.y0=Math.floor(st.pos[1])-8;
+    const r=await fetch('/blocks?y0='+v3.y0+'&count='+v3.count,{headers:headers()});
+    if(!r.ok){const e=await r.json().catch(()=>({}));$('v3info').textContent=e.error||('HTTP '+r.status);return;}
+    v3.meta={cx:+r.headers.get('X-Chunk-X'),cz:+r.headers.get('X-Chunk-Z'),
+             y0:+r.headers.get('X-Y0'),count:+r.headers.get('X-Count')};
+    v3.slab=new Uint16Array(await r.arrayBuffer());
+    v3.y0=v3.meta.y0;
+    v3render();
+  }catch(e){$('v3info').textContent='加载失败：'+e.message;}
+}
+function v3rot(d){v3.rot=(v3.rot+d)&3;v3render();}
+function v3shift(d){if(v3.y0!==null){v3.y0+=d;v3load();}}
+function v3zoom(f){v3.zoom=Math.min(3,Math.max(0.4,v3.zoom*f));v3render();}
+v3load();setInterval(v3load,10000);
 
 // ── 设备日志面板：增量拉取 /log（游标经 X-Log-Next 响应头传递）──
 let dlogSince=0,dlogPaused=false;

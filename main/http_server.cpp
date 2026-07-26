@@ -7,6 +7,9 @@
 //   GET  /inventory → 背包 JSON（46 槽窗口 0 + 主手选中位）
 //   POST /hold      → 请求体 = 快捷栏槽位 0-8，切换主手持有物
 //   GET  /chunk     → 所在区块缓存 + bot 脚下方块柱（连续段压缩）
+//   GET  /blocks    → ?y0=&count=（≤64 层）：16×16×count 方块状态 ID，
+//                     uint16 LE 二进制流（512B/层流式发送），三维视图数据源
+//   GET  /blockmap.js → 状态区间→方块名映射表（flash 常量，浏览器长缓存）
 //   POST /say       → 请求体 = 聊天内容（UTF-8 纯文本，≤256 字节）
 //   POST /cmd       → 请求体 = 指令（开头的 '/' 可有可无，≤256 字节）
 //   POST /jump      → 跳跃一次（原版跳跃曲线，约 0.6 秒）
@@ -59,8 +62,9 @@ static const char* BlockName(const std::uint16_t state)
 
 static const char* TAG = "http_ctl";
 
-// EMBED_TXTFILES 注入的网页（NUL 结尾）
+// EMBED_TXTFILES 注入的网页与方块映射表（NUL 结尾）
 extern const char kIndexHtml[] asm("_binary_index_html_start");
+extern const char kBlockMapJs[] asm("_binary_block_map_js_start");
 
 // 聊天内容上限：256 字节 UTF-8 必然 ≤ 256 个 UTF-16 单元，
 // 不会触发 Minecraft 协议的 256 字符聊天上限（超限会被服务器踢出）
@@ -420,6 +424,60 @@ static esp_err_t chunk_get(httpd_req_t* req)
     return err;
 }
 
+static esp_err_t blockmap_get(httpd_req_t* req)
+{
+    httpd_resp_set_type(req, "text/javascript; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "max-age=86400");
+    return httpd_resp_send(req, kBlockMapJs, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t blocks_get(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    mc::MinecraftConnection::ChunkStatus st{};
+    if (!bot_control::GetChunk(&st) || !st.cached || !st.current)
+        return send_json(req, "409 Conflict",
+                         "{\"ok\":false,\"error\":\"所在区块暂无缓存\"}");
+
+    long y0 = st.base_y, count = 24;
+    char query[64], value[16];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        if (httpd_query_key_value(query, "y0", value, sizeof(value)) == ESP_OK)
+            y0 = strtol(value, nullptr, 10);
+        if (httpd_query_key_value(query, "count", value, sizeof(value)) == ESP_OK)
+            count = strtol(value, nullptr, 10);
+    }
+    if (count < 1) count = 1;
+    if (count > 64) count = 64;
+    const long y_max = st.base_y + st.sections * 16;
+    if (y0 < st.base_y) y0 = st.base_y;
+    if (y0 + count > y_max) y0 = y_max - count;
+
+    char hdr[4][16];
+    snprintf(hdr[0], sizeof(hdr[0]), "%ld", static_cast<long>(st.cx));
+    snprintf(hdr[1], sizeof(hdr[1]), "%ld", static_cast<long>(st.cz));
+    snprintf(hdr[2], sizeof(hdr[2]), "%ld", y0);
+    snprintf(hdr[3], sizeof(hdr[3]), "%ld", count);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "X-Chunk-X", hdr[0]);
+    httpd_resp_set_hdr(req, "X-Chunk-Z", hdr[1]);
+    httpd_resp_set_hdr(req, "X-Y0", hdr[2]);
+    httpd_resp_set_hdr(req, "X-Count", hdr[3]);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    // 逐层流式输出:常驻内存只有这 512 字节(httpd 任务串行,静态安全)
+    static std::uint16_t layer[256];
+    for (long y = y0; y < y0 + count; ++y) {
+        if (!bot_control::GetSlabLayer(static_cast<std::int32_t>(y), layer))
+            std::memset(layer, 0, sizeof(layer));   // 失效层补 air,保长度可预期
+        if (httpd_resp_send_chunk(req, reinterpret_cast<const char*>(layer),
+                                  sizeof(layer)) != ESP_OK)
+            return ESP_FAIL;
+    }
+    return httpd_resp_send_chunk(req, nullptr, 0);
+}
+
 static esp_err_t hold_post(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
@@ -486,6 +544,8 @@ void http_server_start()
         { .uri = "/log",       .method = HTTP_GET,  .handler = log_get,       .user_ctx = nullptr },
         { .uri = "/inventory", .method = HTTP_GET,  .handler = inventory_get, .user_ctx = nullptr },
         { .uri = "/chunk",     .method = HTTP_GET,  .handler = chunk_get,     .user_ctx = nullptr },
+        { .uri = "/blocks",    .method = HTTP_GET,  .handler = blocks_get,    .user_ctx = nullptr },
+        { .uri = "/blockmap.js", .method = HTTP_GET, .handler = blockmap_get, .user_ctx = nullptr },
         { .uri = "/hold",      .method = HTTP_POST, .handler = hold_post,     .user_ctx = nullptr },
         { .uri = "/say",       .method = HTTP_POST, .handler = say_post,      .user_ctx = nullptr },
         { .uri = "/cmd",       .method = HTTP_POST, .handler = cmd_post,      .user_ctx = nullptr },

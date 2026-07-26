@@ -95,4 +95,7 @@ bool GetChunk(mc::MinecraftConnection::ChunkStatus* out);
 /// bot 所在方块柱的状态 ID（自 base_y 起）；返回数量，0 = 无数据
 int GetChunkColumn(std::uint16_t* out, int max, std::int32_t* base_y);
 
+/// 缓存区块某世界 Y 层的 16×16 状态 ID（三维视图用）；false = 无数据
+bool GetSlabLayer(std::int32_t world_y, std::uint16_t* out256);
+
 } // namespace bot_control

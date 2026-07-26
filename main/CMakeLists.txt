@@ -9,9 +9,10 @@ idf_component_register(
         "slot_reader.cpp"
     INCLUDE_DIRS
         "."
-    # 网页控制台（NUL 结尾文本，经 _binary_index_html_start 引用）
+    # 网页控制台与方块映射表（NUL 结尾文本，经 _binary_*_start 引用）
     EMBED_TXTFILES
         "index.html"
+        "block_map.js"
     REQUIRES
         # 网络基础
         esp_netif

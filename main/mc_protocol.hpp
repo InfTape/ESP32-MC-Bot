@@ -163,6 +163,10 @@ public:
     /// 返回写入数量（sections×16，最多 max）；0 = 无缓存/已走出缓存区块
     int GetColumnStates(std::uint16_t* out, int max, std::int32_t* base_y) const;
 
+    /// 提取缓存区块某一世界 Y 层的 16×16 方块状态 ID（out[lz*16+lx]，256 项）。
+    /// 供 /blocks 三维视图逐层流式输出。false = 无缓存/越界/已走出缓存区块
+    bool GetSlabLayer(std::int32_t world_y, std::uint16_t* out) const;
+
     /// 掐断 socket，令 Run() 走异常路径退出（由外层重连循环接管）
     void RequestDisconnect() { socket_.Shutdown(); }
 

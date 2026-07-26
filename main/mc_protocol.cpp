@@ -1142,6 +1142,37 @@ int MinecraftConnection::GetColumnStates(std::uint16_t* out, const int max,
     return written;
 }
 
+bool MinecraftConnection::GetSlabLayer(const std::int32_t world_y, std::uint16_t* out) const
+{
+    const MutexGuard guard(send_mutex_);
+    if (!chunk_.known || !has_position_) return false;
+    if (static_cast<std::int32_t>(std::floor(x_ / 16.0)) != chunk_.cx ||
+        static_cast<std::int32_t>(std::floor(z_ / 16.0)) != chunk_.cz)
+        return false;
+
+    const std::int32_t base = (chunk_.sections == 24) ? -64 : 0;
+    const std::int32_t iy   = world_y - base;
+    if (iy < 0 || iy >= chunk_.sections * 16) return false;
+    const std::int32_t s  = iy / 16;
+    const int          ly = iy % 16;
+
+    // 定位第 s 个 section 起点（跳过全为指针步进，开销极小）
+    ChunkCursor cursor{chunk_.data, 0};
+    for (std::int32_t i = 0; i < s; ++i)
+        if (!WalkSection(cursor, -1, nullptr)) return false;
+    const std::size_t sec_start = cursor.pos;
+
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int lx = 0; lx < 16; ++lx) {
+            ChunkCursor c2{chunk_.data, sec_start};
+            std::int32_t state = 0;
+            if (!WalkSection(c2, (ly * 16 + lz) * 16 + lx, &state)) return false;
+            out[lz * 16 + lx] = static_cast<std::uint16_t>(state);
+        }
+    }
+    return true;
+}
+
 void MinecraftConnection::GetInventory(InventoryView* out) const
 {
     const MutexGuard guard(send_mutex_);
