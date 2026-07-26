@@ -26,6 +26,14 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 #log,#dlog{height:180px;overflow-y:auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 #dlog{height:220px;color:var(--muted)}
 .cardtitle{font-size:13px;color:var(--muted);margin:0 0 8px}
+.invgrid{display:grid;grid-template-columns:repeat(9,1fr);gap:4px;margin-top:6px}
+.invgrid.small{grid-template-columns:repeat(9,1fr)}
+.cell{position:relative;aspect-ratio:1;border:1px solid var(--line);border-radius:6px;background:var(--bg);font-size:9px;line-height:1.15;padding:2px 3px;overflow:hidden;color:var(--muted);overflow-wrap:anywhere}
+.cell.filled{color:var(--fg)}
+.cell .cnt{position:absolute;right:3px;bottom:1px;font-weight:700;font-size:11px;color:var(--fg)}
+.cell.held{border:2px solid var(--accent)}
+#hotbar .cell{cursor:pointer}
+.invlabel{font-size:11px;color:var(--muted);margin:8px 0 0}
 #log .in{color:var(--muted)}
 #log .err{color:var(--danger)}
 </style>
@@ -73,6 +81,24 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 <div class="card">
 <div id="log"></div>
 <div class="row"><input id="cli" placeholder="输入命令，help 查看用法" autocomplete="off" spellcheck="false"><button onclick="submitCli()">执行</button></div>
+</div>
+<div class="card">
+<p class="cardtitle">背包<span id="invstate"></span></p>
+<div class="invlabel">盔甲 / 副手</div>
+<div class="invgrid" id="armor"></div>
+<div class="invlabel">背包（槽 9-35）</div>
+<div class="invgrid" id="maininv"></div>
+<div class="invlabel">快捷栏（点击切换主手）</div>
+<div class="invgrid" id="hotbar"></div>
+</div>
+<div class="card">
+<p class="cardtitle">所在区块</p>
+<dl>
+<dt>区块 / 缓存</dt><dd id="ckmeta">–</dd>
+<dt>脚下方块</dt><dd id="ckon">–</dd>
+</dl>
+<div class="invlabel">脚下方块柱（连续段）</div>
+<div id="ckcol" style="font:12px/1.6 ui-monospace,Menlo,Consolas,monospace;color:var(--muted);max-height:120px;overflow-y:auto"></div>
 </div>
 <div class="card">
 <p class="cardtitle">设备日志（esp_log 实时镜像，2 秒增量拉取）</p>
@@ -140,9 +166,11 @@ function parseCli(t){
     case 'walk':
       return rest?{ep:'walk',body:rest}:{err:'用法：walk north|south|east|west [距离] 或 walk dx dz'};
     case 'use':return{ep:'use',body:rest};
+    case 'hold':
+      return /^[0-8]$/.test(rest)?{ep:'hold',body:rest}:{err:'用法：hold <0-8>'};
     case 'jump':case 'attack':case 'reconnect':
       return rest?{err:head+' 不接受参数'}:{ep:head,body:''};
-    case 'status':case 'clear':case 'help':
+    case 'status':case 'clear':case 'help':case 'inv':case 'chunk':
       return rest?{err:head+' 不接受参数'}:{special:head};
     default:return{err:'未知命令：'+head+'，输入 help 查看用法'};
   }
@@ -156,6 +184,9 @@ const HELP=[
  'use                     右键使用手持物品',
  'use <x> <y> <z> [face]  对方块右键，face：0下 1上 2北 3南 4西 5东',
  'attack                  左键攻击 3 格内最近的活体',
+ 'inv                     打印背包非空槽位',
+ 'hold <0-8>              主手切换到快捷栏第 n 号位',
+ 'chunk                   打印所在区块的方块柱',
  'status                  查询状态',
  'reconnect               断线重连',
  'clear / help            清空输出 / 本帮助'
@@ -174,6 +205,30 @@ async function runCli(t){
   if(p.err){logLine('✗ '+p.err,'err');return;}
   if(p.special==='clear'){$('log').textContent='';return;}
   if(p.special==='help'){HELP.forEach(h=>logLine(h));return;}
+  if(p.special==='inv'){
+    try{
+      const r=await fetch('/inventory',{headers:headers()});
+      const s=await r.json();
+      if(!s.ok){logLine('✗ '+(s.error||'获取失败'),'err');return;}
+      if(!s.slots.length){logLine('背包为空'+(s.synced?'':'（尚未同步）'));return;}
+      const SEC=i=>i===0?'合成出':i<5?'合成':i<9?'盔甲':i<36?'背包':i<45?'快捷'+(i-35):'副手';
+      s.slots.forEach(x=>logLine('['+String(x.s).padStart(2)+' '+SEC(x.s)+'] '+x.n+' ×'+x.c+(x.s===36+s.held?'  ← 主手':'')));
+      logLine('主手：快捷栏 '+(s.held+1)+' 号位');
+    }catch(e){logLine('✗ '+e.message,'err');}
+    return;
+  }
+  if(p.special==='chunk'){
+    try{
+      const r=await fetch('/chunk',{headers:headers()});
+      const s=await r.json();
+      if(!s.ok){logLine('✗ '+(s.error||'获取失败'),'err');return;}
+      if(!s.cached){logLine('区块未缓存：'+(s.hint||''));return;}
+      logLine('区块 ('+s.chunk[0]+', '+s.chunk[1]+') · '+s.sections+' 段 · '+s.data_bytes+' B'+(s.current?'':' · 已走出'));
+      if(s.standing_on)logLine('脚下 '+s.standing_on+'｜脚 '+s.feet+'｜头 '+s.head);
+      (s.column||[]).slice().reverse().forEach(r=>logLine('Y '+String(r.from).padStart(4)+'…'+String(r.to).padStart(4)+'  '+r.b));
+    }catch(e){logLine('✗ '+e.message,'err');}
+    return;
+  }
   if(p.special==='status'){
     try{
       const r=await fetch('/status',{headers:headers()});
@@ -210,6 +265,58 @@ $('cli').addEventListener('keydown',e=>{
   }
 });
 logLine('ESP32-MC-Bot 命令行，输入 help 查看可用命令');
+
+// ── 背包面板：/inventory 3 秒轮询,快捷栏可点击切换主手 ──
+const ARMOR_SLOTS=[[5,'头'],[6,'胸'],[7,'腿'],[8,'靴'],[45,'副手']];
+function shortName(n){return n.replace(/_/g,' ');}
+function cellHtml(item,label){
+  if(!item)return '<span style="opacity:.4">'+(label||'')+'</span>';
+  return shortName(item.n)+'<span class="cnt">'+(item.c>1?item.c:'')+'</span>';
+}
+function buildCells(){
+  $('armor').innerHTML=ARMOR_SLOTS.map(([s,l])=>'<div class="cell" id="inv'+s+'" title=""></div>').join('');
+  $('maininv').innerHTML=Array.from({length:27},(_,i)=>'<div class="cell" id="inv'+(9+i)+'"></div>').join('');
+  $('hotbar').innerHTML=Array.from({length:9},(_,i)=>'<div class="cell" id="inv'+(36+i)+'" onclick="holdSlot('+i+')"></div>').join('');
+}
+buildCells();
+async function holdSlot(i){
+  const s=await post('hold',String(i));
+  note(s.ok?('主手已切到快捷栏 '+(i+1)+' 号位'):s.error,!s.ok);
+  pollInv();
+}
+async function pollInv(){
+  try{
+    const r=await fetch('/inventory',{headers:headers()});
+    const s=await r.json();
+    if(!s.ok)return;
+    $('invstate').textContent=s.synced?'':'（尚未从服务器同步）';
+    const by={};(s.slots||[]).forEach(x=>{by[x.s]=x;});
+    for(let i=5;i<46;i++){
+      const el=$('inv'+i);
+      if(!el)continue;
+      const item=by[i];
+      const label=(ARMOR_SLOTS.find(a=>a[0]===i)||[])[1];
+      el.innerHTML=cellHtml(item,label);
+      el.className='cell'+(item?' filled':'')+(i===36+s.held?' held':'');
+      el.title=item?(item.n+' ×'+item.c):'';
+    }
+  }catch(e){}
+}
+pollInv();setInterval(pollInv,3000);
+
+// ── 所在区块面板：/chunk 5 秒轮询 ──
+async function pollChunk(){
+  try{
+    const r=await fetch('/chunk',{headers:headers()});
+    const s=await r.json();
+    if(!s.ok)return;
+    if(!s.cached){$('ckmeta').textContent='未缓存';$('ckon').textContent='–';$('ckcol').textContent=s.hint||'';return;}
+    $('ckmeta').textContent='('+s.chunk[0]+', '+s.chunk[1]+') · '+s.sections+' 段 · '+(s.data_bytes/1024).toFixed(1)+' KiB'+(s.current?'':' · 已走出该区块');
+    $('ckon').textContent=s.standing_on?(s.standing_on+'（脚:'+s.feet+' 头:'+s.head+'）'):'–';
+    $('ckcol').textContent=(s.column||[]).map(r=>'Y '+String(r.from).padStart(4)+'…'+String(r.to).padStart(4)+'  '+r.b).reverse().join('\n');
+  }catch(e){}
+}
+pollChunk();setInterval(pollChunk,5000);
 
 // ── 设备日志面板：增量拉取 /log（游标经 X-Log-Next 响应头传递）──
 let dlogSince=0,dlogPaused=false;

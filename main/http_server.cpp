@@ -4,6 +4,9 @@
 //   GET  /          → 内嵌网页控制台（index.html，编译期打包进固件）
 //   GET  /status    → JSON 运行状态（连接状态 / 堆内存 / 在线时长 / 流量统计）
 //   GET  /log       → 设备日志增量拉取（?since=<游标>，X-Log-Next 响应头带回新游标）
+//   GET  /inventory → 背包 JSON（46 槽窗口 0 + 主手选中位）
+//   POST /hold      → 请求体 = 快捷栏槽位 0-8，切换主手持有物
+//   GET  /chunk     → 所在区块缓存 + bot 脚下方块柱（连续段压缩）
 //   POST /say       → 请求体 = 聊天内容（UTF-8 纯文本，≤256 字节）
 //   POST /cmd       → 请求体 = 指令（开头的 '/' 可有可无，≤256 字节）
 //   POST /jump      → 跳跃一次（原版跳跃曲线，约 0.6 秒）
@@ -36,6 +39,23 @@
 
 #include "bot_control.hpp"
 #include "log_buffer.hpp"
+
+// 物品注册表 ID → 名称、方块状态 ID → 方块名（生成文件，协议 772）
+#include "item_names.inc"
+#include "block_states.inc"
+
+static const char* BlockName(const std::uint16_t state)
+{
+    if (state > kBlockStateMax) return "unknown";
+    // kBlockStateMin 升序且区间连续：找最后一个 min <= state
+    int lo = 0, hi = kBlockCount - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (kBlockStateMin[mid] <= state) lo = mid;
+        else                              hi = mid - 1;
+    }
+    return kBlockNames[lo];
+}
 
 static const char* TAG = "http_ctl";
 
@@ -282,6 +302,139 @@ static esp_err_t use_post(httpd_req_t* req)
     return send_action_result(req, bot_control::UseOnBlock(x, y, z, face));
 }
 
+static esp_err_t inventory_get(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    mc::MinecraftConnection::InventoryView view{};
+    if (!bot_control::GetInventory(&view))
+        return send_json(req, "503 Service Unavailable",
+                         "{\"ok\":false,\"error\":\"未连接服务器（正在重连间隙）\"}");
+
+    // 46 槽全非空的最坏情况 ~4.5KB，走堆
+    constexpr std::size_t kJsonCap = 6144;
+    char* json = static_cast<char*>(
+        heap_caps_malloc(kJsonCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (json == nullptr) json = static_cast<char*>(malloc(kJsonCap));
+    if (json == nullptr) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_send(req, "oom", HTTPD_RESP_USE_STRLEN);
+    }
+
+    std::size_t used = static_cast<std::size_t>(snprintf(
+        json, kJsonCap, "{\"ok\":true,\"synced\":%s,\"held\":%u,\"slots\":[",
+        view.synced ? "true" : "false", static_cast<unsigned>(view.held)));
+    bool first = true;
+    for (std::size_t i = 0; i < mc::MinecraftConnection::kInventorySize; ++i) {
+        const auto& slot = view.slots[i];
+        if (!slot.known || slot.item_id == 0) continue;
+        const char* name = (slot.item_id > 0 && slot.item_id < kItemNameCount)
+                               ? kItemNames[slot.item_id] : "unknown";
+        const int n = snprintf(json + used, kJsonCap - used,
+                               "%s{\"s\":%u,\"id\":%d,\"n\":\"%s\",\"c\":%u}",
+                               first ? "" : ",", static_cast<unsigned>(i),
+                               static_cast<int>(slot.item_id), name,
+                               static_cast<unsigned>(slot.count));
+        if (n < 0 || used + static_cast<std::size_t>(n) >= kJsonCap - 4) break;
+        used += static_cast<std::size_t>(n);
+        first = false;
+    }
+    snprintf(json + used, kJsonCap - used, "]}");
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    const esp_err_t err = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    free(json);
+    return err;
+}
+
+static esp_err_t chunk_get(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    mc::MinecraftConnection::ChunkStatus st{};
+    if (!bot_control::GetChunk(&st))
+        return send_json(req, "503 Service Unavailable",
+                         "{\"ok\":false,\"error\":\"未连接服务器（正在重连间隙）\"}");
+    if (!st.cached)
+        return send_json(req, "200 OK",
+                         "{\"ok\":true,\"cached\":false,"
+                         "\"hint\":\"尚未收到所在区块（或体积超出可用内存被放弃）\"}");
+
+    static std::uint16_t column[24 * 16];   // httpd 单任务串行,静态缓冲安全
+    std::int32_t base_y = 0;
+    const int n = bot_control::GetChunkColumn(column, 24 * 16, &base_y);
+
+    constexpr std::size_t kCap = 4096;
+    char* json = static_cast<char*>(
+        heap_caps_malloc(kCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (json == nullptr) json = static_cast<char*>(malloc(kCap));
+    if (json == nullptr) {
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_send(req, "oom", HTTPD_RESP_USE_STRLEN);
+    }
+
+    std::size_t used = static_cast<std::size_t>(snprintf(
+        json, kCap,
+        "{\"ok\":true,\"cached\":true,\"current\":%s,\"chunk\":[%ld,%ld],"
+        "\"sections\":%ld,\"base_y\":%ld,\"data_bytes\":%u,\"column\":[",
+        st.current ? "true" : "false", static_cast<long>(st.cx),
+        static_cast<long>(st.cz), static_cast<long>(st.sections),
+        static_cast<long>(st.base_y), static_cast<unsigned>(st.data_bytes)));
+
+    // 方块柱连续段压缩：[{"from":,"to":,"b":"stone"}…]
+    bool first = true;
+    for (int i = 0; i < n;) {
+        int j = i;
+        while (j + 1 < n && column[j + 1] == column[i]) ++j;
+        const int w = snprintf(json + used, kCap - used,
+                               "%s{\"from\":%d,\"to\":%d,\"b\":\"%s\"}",
+                               first ? "" : ",", static_cast<int>(base_y) + i,
+                               static_cast<int>(base_y) + j, BlockName(column[i]));
+        if (w < 0 || used + static_cast<std::size_t>(w) >= kCap - 96) break;
+        used += static_cast<std::size_t>(w);
+        first = false;
+        i = j + 1;
+    }
+    used += static_cast<std::size_t>(snprintf(json + used, kCap - used, "]"));
+
+    // 站立信息：脚下 / 脚 / 头（依赖 /status 的 pos.y；直接由列给出）
+    if (n > 0) {
+        bot_control::Status s = bot_control::GetStatus();
+        const int feet = static_cast<int>(std::floor(s.y)) - base_y;
+        if (s.has_pos && feet - 1 >= 0 && feet + 1 < n)
+            snprintf(json + used, kCap - used,
+                     ",\"standing_on\":\"%s\",\"feet\":\"%s\",\"head\":\"%s\"}",
+                     BlockName(column[feet - 1]), BlockName(column[feet]),
+                     BlockName(column[feet + 1]));
+        else
+            snprintf(json + used, kCap - used, "}");
+    } else {
+        snprintf(json + used, kCap - used, "}");
+    }
+
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    const esp_err_t err = httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+    free(json);
+    return err;
+}
+
+static esp_err_t hold_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    char body[8];
+    if (!read_body(req, body, sizeof(body)))
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"请求体 = 快捷栏槽位 0-8\"}");
+    int slot = -1;
+    if (sscanf(body, "%d", &slot) != 1 || slot < 0 || slot > 8)
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"槽位须为 0-8\"}");
+    return send_action_result(req, bot_control::HoldSlot(slot));
+}
+
 static esp_err_t attack_post(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
@@ -318,7 +471,7 @@ void http_server_start()
     config.server_port     = CONFIG_MC_HTTP_PORT;
     config.stack_size      = 8192;   // handler 内有 640B JSON + 257B body 缓冲
     config.lru_purge_enable = true;
-    config.max_uri_handlers = 12;
+    config.max_uri_handlers = 16;
 
     httpd_handle_t server = nullptr;
     const esp_err_t err = httpd_start(&server, &config);
@@ -331,6 +484,9 @@ void http_server_start()
         { .uri = "/",          .method = HTTP_GET,  .handler = index_get,     .user_ctx = nullptr },
         { .uri = "/status",    .method = HTTP_GET,  .handler = status_get,    .user_ctx = nullptr },
         { .uri = "/log",       .method = HTTP_GET,  .handler = log_get,       .user_ctx = nullptr },
+        { .uri = "/inventory", .method = HTTP_GET,  .handler = inventory_get, .user_ctx = nullptr },
+        { .uri = "/chunk",     .method = HTTP_GET,  .handler = chunk_get,     .user_ctx = nullptr },
+        { .uri = "/hold",      .method = HTTP_POST, .handler = hold_post,     .user_ctx = nullptr },
         { .uri = "/say",       .method = HTTP_POST, .handler = say_post,      .user_ctx = nullptr },
         { .uri = "/cmd",       .method = HTTP_POST, .handler = cmd_post,      .user_ctx = nullptr },
         { .uri = "/jump",      .method = HTTP_POST, .handler = jump_post,     .user_ctx = nullptr },

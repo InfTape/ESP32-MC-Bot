@@ -63,6 +63,9 @@ public:
     /// 精确接收 length 字节；running=false 时抛出 runtime_error
     void ReceiveExact(Bytes& output, std::size_t length, const volatile bool& running);
 
+    /// 精确读取并丢弃 length 字节（堆装不下的超大帧，保连接不崩）
+    void DiscardExact(std::size_t length, const volatile bool& running);
+
     /// 双向掐断连接（线程安全，可从其他任务调用）：
     /// 阻塞中的 recv 会立刻返回 0，走「server closed」异常路径进入重连
     void Shutdown();
@@ -119,6 +122,47 @@ public:
     /// 当前追踪的实体数量（视距 2 范围内服务器同步的实体）
     std::size_t EntityCount() const;
 
+    // ── 背包 ─────────────────────────────────────────────────────────────────
+    // 窗口 0 布局：0 合成输出 | 1-4 合成格 | 5-8 盔甲 | 9-35 背包 |
+    // 36-44 快捷栏 | 45 副手
+
+    static constexpr std::size_t kInventorySize = 46;
+
+    struct InvSlot {
+        std::int16_t item_id;   // 0 = air/空
+        std::uint8_t count;
+        bool         known;     // false = 该槽尚未从服务器解析到
+    };
+    struct InventoryView {
+        bool         synced;    // 收到过整包背包内容
+        std::uint8_t held;      // 快捷栏选中位 0-8
+        InvSlot      slots[kInventorySize];
+    };
+
+    void GetInventory(InventoryView* out) const;
+
+    /// 切换主手快捷栏槽位（0-8），乐观更新本地 held
+    void SendHoldSlot(std::uint8_t slot);
+
+    // ── 区块缓存 ─────────────────────────────────────────────────────────────
+    // 只缓存 bot 所在的那一个区块：收到区块包时与当前坐标比对，命中才
+    // 完整解压并拷走 sections 原始缓冲（方块按需从调色板解码）。
+    // 走出缓存区块后数据即失效（无重发协议），重连可重新获取。
+
+    struct ChunkStatus {
+        bool         cached;
+        std::int32_t cx, cz;        // 缓存的区块坐标
+        std::int32_t sections;      // section 数（24 = 主世界，base_y=-64）
+        std::int32_t base_y;
+        std::size_t  data_bytes;    // sections 原始缓冲大小
+        bool         current;       // 缓存是否就是 bot 当前所在区块
+    };
+    ChunkStatus GetChunkStatus() const;
+
+    /// 提取 bot 当前 (x,z) 所在整根方块柱的状态 ID（从 base_y 向上）。
+    /// 返回写入数量（sections×16，最多 max）；0 = 无缓存/已走出缓存区块
+    int GetColumnStates(std::uint16_t* out, int max, std::int32_t* base_y) const;
+
     /// 掐断 socket，令 Run() 走异常路径退出（由外层重连循环接管）
     void RequestDisconnect() { socket_.Shutdown(); }
 
@@ -150,6 +194,12 @@ private:
     void HandleConfiguration(std::int32_t pid, const Bytes& pkt, std::size_t off);
     void HandlePlay         (std::int32_t pid, const Bytes& pkt, std::size_t off);
     bool HandleEntityPacket (std::int32_t pid, const Bytes& pkt, std::size_t off);
+    bool HandleInventoryPacket(std::int32_t pid, const Bytes& pkt, std::size_t off);
+    void StoreInvSlot(std::int32_t slot, std::int32_t item_id, std::int32_t count);
+    void ParseChunkPacket(const Bytes& pkt, std::size_t off);
+    Bytes TryInflateWantedChunk(const Bytes& frame, std::size_t off,
+                                std::int32_t uncomp_len);
+    bool CurrentChunk(std::int32_t* cx, std::int32_t* cz) const;
 
     TcpSocket     socket_;
     // volatile：Run() 所在任务写、控制任务读（ReadyForChat / HasPosition 门禁）
@@ -170,6 +220,20 @@ private:
         bool   living;
     };
     std::unordered_map<std::int32_t, TrackedEntity> entities_;
+
+    // 背包状态（send_mutex_ 内读写）
+    InvSlot      inventory_[kInventorySize] = {};
+    std::uint8_t held_index_    = 0;
+    bool         inventory_synced_ = false;
+
+    // 区块缓存（send_mutex_ 内读写）
+    struct ChunkCache {
+        bool         known = false;
+        std::int32_t cx = 0, cz = 0;
+        std::int32_t sections = 0;
+        Bytes        data;          // sections 原始缓冲（调色板按需解码）
+    };
+    ChunkCache chunk_;
     // 递归锁：串行化各任务的 socket 写入与位置状态读写
     //（StepMove 等在锁内更新位置后调用 SendPacket 再次进锁）
     SemaphoreHandle_t send_mutex_        = nullptr;

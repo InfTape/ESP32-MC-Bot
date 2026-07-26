@@ -254,6 +254,45 @@ SendResult Attack(std::int32_t* entity_id, double* distance)
     }
 }
 
+bool GetInventory(mc::MinecraftConnection::InventoryView* out)
+{
+    Lock lock(s_mutex);
+    if (s_conn == nullptr) return false;
+    s_conn->GetInventory(out);
+    return true;
+}
+
+SendResult HoldSlot(const int slot)
+{
+    Lock lock(s_mutex);
+    if (s_conn == nullptr)       return SendResult::NotConnected;
+    if (!s_conn->ReadyForChat()) return SendResult::NotInPlay;
+    try {
+        s_conn->SendHoldSlot(static_cast<std::uint8_t>(slot));
+        return SendResult::Ok;
+    } catch (const std::exception& e) {
+        ESP_LOGE(TAG, "hold slot failed: %s", e.what());
+        return SendResult::SendFailed;
+    } catch (...) {
+        return SendResult::SendFailed;
+    }
+}
+
+bool GetChunk(mc::MinecraftConnection::ChunkStatus* out)
+{
+    Lock lock(s_mutex);
+    if (s_conn == nullptr) return false;
+    *out = s_conn->GetChunkStatus();
+    return true;
+}
+
+int GetChunkColumn(std::uint16_t* out, const int max, std::int32_t* base_y)
+{
+    Lock lock(s_mutex);
+    if (s_conn == nullptr) return 0;
+    return s_conn->GetColumnStates(out, max, base_y);
+}
+
 Status GetStatus()
 {
     Lock lock(s_mutex);

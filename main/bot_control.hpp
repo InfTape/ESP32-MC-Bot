@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <string>
 
-namespace mc { class MinecraftConnection; }
+#include "mc_protocol.hpp"
 
 namespace bot_control {
 
@@ -78,5 +78,21 @@ SendResult UseOnBlock(std::int32_t x, std::int32_t y, std::int32_t z,
                       std::int32_t face);     // 对方块右键。face：0下 1上 2北 3南 4西 5东
 SendResult Attack(std::int32_t* entity_id,
                   double* distance);          // 左键攻击 3 格内最近活体；命中时回填目标信息
+
+// ── 背包 ─────────────────────────────────────────────────────────────────────
+
+/// 拷贝当前背包视图；false = 无活跃连接
+bool GetInventory(mc::MinecraftConnection::InventoryView* out);
+
+/// 切换主手快捷栏槽位（0-8）
+SendResult HoldSlot(int slot);
+
+// ── 区块 ─────────────────────────────────────────────────────────────────────
+
+/// 区块缓存状态；false = 无活跃连接
+bool GetChunk(mc::MinecraftConnection::ChunkStatus* out);
+
+/// bot 所在方块柱的状态 ID（自 base_y 起）；返回数量，0 = 无数据
+int GetChunkColumn(std::uint16_t* out, int max, std::int32_t* base_y);
 
 } // namespace bot_control

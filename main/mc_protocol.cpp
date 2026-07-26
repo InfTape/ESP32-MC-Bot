@@ -17,6 +17,7 @@
 #include <zlib.h>
 
 // ── ESP-IDF ──────────────────────────────────────────────────────────────────
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
 
@@ -29,6 +30,7 @@
 #include <stdexcept>
 
 #include "mc_protocol.hpp"
+#include "slot_reader.hpp"
 
 static const char* TAG = "mc_proto";
 
@@ -202,9 +204,12 @@ namespace PlayClientbound {
     constexpr std::int32_t AddEntity         = 1;
     constexpr std::int32_t ChunkBatchFinished= 11;
     constexpr std::int32_t ChunkBatchStart   = 12;
+    constexpr std::int32_t ContainerSetContent = 18;
+    constexpr std::int32_t ContainerSetSlot  = 20;
     constexpr std::int32_t Disconnect        = 28;
     constexpr std::int32_t EntityPositionSync= 31;
     constexpr std::int32_t KeepAlive         = 38;
+    constexpr std::int32_t LevelChunkWithLight = 39;
     constexpr std::int32_t Login             = 43;
     constexpr std::int32_t MoveEntityPos     = 46;
     constexpr std::int32_t MoveEntityPosRot  = 47;
@@ -213,6 +218,8 @@ namespace PlayClientbound {
     constexpr std::int32_t PlayerPosition    = 65;
     constexpr std::int32_t RemoveEntities    = 70;
     constexpr std::int32_t RotateHead        = 76;
+    constexpr std::int32_t SetHeldSlot       = 98;
+    constexpr std::int32_t SetPlayerInventory= 101;
     constexpr std::int32_t StartConfiguration= 111;
     constexpr std::int32_t TeleportEntity    = 118;
 }
@@ -228,6 +235,7 @@ namespace PlayServerbound {
     constexpr std::int32_t MovePlayerPosRot   = 30;
     constexpr std::int32_t PlayerLoaded       = 43;
     constexpr std::int32_t Pong               = 44;
+    constexpr std::int32_t SetCarriedItem     = 52;
     constexpr std::int32_t Swing              = 60;
     constexpr std::int32_t UseItemOn          = 63;
     constexpr std::int32_t UseItem            = 64;
@@ -334,6 +342,23 @@ void TcpSocket::Shutdown()
     // 避免 fd 号被复用后误伤其他连接
     if (socket_ >= 0)
         shutdown(socket_, SHUT_RDWR);
+}
+
+void TcpSocket::DiscardExact(const std::size_t length, const volatile bool& running)
+{
+    char sink[2048];
+    std::size_t received = 0;
+    while (received < length && running) {
+        const std::size_t rem = length - received;
+        const int chunk = static_cast<int>(rem > sizeof(sink) ? sizeof(sink) : rem);
+        const int n = recv(socket_, sink, chunk, 0);
+        if (n > 0) { received += static_cast<std::size_t>(n); continue; }
+        if (n == 0) throw std::runtime_error("server closed the connection");
+        if (IsTimeout()) continue;
+        throw std::runtime_error("socket recv failed");
+    }
+    if (received != length)
+        throw std::runtime_error("receive interrupted before completion");
 }
 
 bool TcpSocket::IsTimeout()
@@ -451,6 +476,16 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
     if (frame_len < 0 || frame_len > CONFIG_MC_MAX_FRAME_LENGTH)
         throw std::runtime_error("invalid frame length: " + std::to_string(frame_len));
 
+    // 压缩帧要先整帧落进内存。无 PSRAM 时区块爆发期的超大帧可能超过最大
+    // 连续空闲块——此时流式读丢保连接，而不是 bad_alloc 崩掉重连
+    if (static_cast<std::size_t>(frame_len) + 16384 >
+        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)) {
+        ESP_LOGW(TAG, "[recv] frame %" PRId32 " B exceeds free heap, discarded", frame_len);
+        socket_.DiscardExact(static_cast<std::size_t>(frame_len), running);
+        received_wire_bytes_ += static_cast<std::uint64_t>(frame_len);
+        return {0x80, 0x80, 0x01};
+    }
+
     Bytes frame;
     socket_.ReceiveExact(frame, static_cast<std::size_t>(frame_len), running);
     received_wire_bytes_ += static_cast<std::uint64_t>(frame_len);
@@ -468,18 +503,28 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
         throw std::runtime_error("bad uncompressed_length: " + std::to_string(uncomp_len));
 
     if (uncomp_len > 100000) {
-        // 在 QEMU 或无外置 PSRAM 模式下，直接忽略超过 100KB 的世界区块渲染包（对 AFK 挂机发指令无任何作用）
-        return {0x80, 0x80, 0x01}; // 返回一个未使用的虚拟 Packet ID (16384)，让状态机静默丢弃
+        // 超大包基本都是区块渲染包。流式解压前 16 字节窥探包头：
+        // 若正是 bot 所在区块且内存装得下 → 完整解压交给状态机缓存；
+        // 其余照旧静默丢弃，保住 RAM
+        Bytes wanted = TryInflateWantedChunk(frame, off, uncomp_len);
+        if (!wanted.empty()) return wanted;
+        return {0x80, 0x80, 0x01}; // 未使用的虚拟 Packet ID (16384)，让状态机静默丢弃
     }
 
-    Bytes packet(static_cast<std::size_t>(uncomp_len));
-    uLongf dest_len = static_cast<uLongf>(packet.size());
-    const int z = uncompress(packet.data(), &dest_len,
-                             frame.data() + off,
-                             static_cast<uLong>(frame.size() - off));
-    if (z != Z_OK || dest_len != packet.size())
-        throw std::runtime_error("zlib uncompress failed: " + std::to_string(z));
-    return packet;
+    try {
+        Bytes packet(static_cast<std::size_t>(uncomp_len));
+        uLongf dest_len = static_cast<uLongf>(packet.size());
+        const int z = uncompress(packet.data(), &dest_len,
+                                 frame.data() + off,
+                                 static_cast<uLong>(frame.size() - off));
+        if (z != Z_OK || dest_len != packet.size())
+            throw std::runtime_error("zlib uncompress failed: " + std::to_string(z));
+        return packet;
+    } catch (const std::bad_alloc&) {
+        // 解压缓冲分配失败：丢这一包，别丢整条连接
+        ESP_LOGW(TAG, "[recv] no heap for %" PRId32 " B packet, discarded", uncomp_len);
+        return {0x80, 0x80, 0x01};
+    }
 }
 
 void MinecraftConnection::SendPacket(const std::int32_t pid, const Bytes& payload)
@@ -773,6 +818,349 @@ std::size_t MinecraftConnection::EntityCount() const
     return entities_.size();
 }
 
+// ── 背包 ─────────────────────────────────────────────────────────────────────
+
+void MinecraftConnection::StoreInvSlot(const std::int32_t slot,
+                                       const std::int32_t item_id,
+                                       const std::int32_t count)
+{
+    if (slot < 0 || slot >= static_cast<std::int32_t>(kInventorySize)) return;
+    const MutexGuard guard(send_mutex_);
+    inventory_[slot].item_id = static_cast<std::int16_t>(item_id);
+    inventory_[slot].count   = static_cast<std::uint8_t>(count);
+    inventory_[slot].known   = true;
+}
+
+/// 背包相关 clientbound 包；返回 true = 已处理。
+/// Slot 解析失败被限制在本包内（帧有长度框定），后续由单槽更新自愈
+bool MinecraftConnection::HandleInventoryPacket(const std::int32_t pid, const Bytes& pkt,
+                                                std::size_t off)
+{
+    if (pid == PacketId::PlayClientbound::ContainerSetContent) {
+        const std::int32_t window_id = ReadVarInt(pkt, off);
+        if (window_id != 0) return true;   // 只关心玩家背包
+        ReadVarInt(pkt, off);              // state id
+        const std::int32_t count = ReadVarInt(pkt, off);
+
+        SlotReader reader(pkt, off);
+        std::int32_t parsed = 0;
+        for (std::int32_t i = 0; i < count && i < static_cast<std::int32_t>(kInventorySize); ++i) {
+            SlotInfo info{};
+            bool tail_ok = false;
+            if (!reader.ReadSlot(&info, &tail_ok)) break;
+            StoreInvSlot(i, info.present ? info.item_id : 0,
+                         info.present ? info.count : 0);
+            parsed = i + 1;
+            if (!tail_ok) break;           // 未知组件：本包到此为止，已解析的保留
+        }
+        {
+            const MutexGuard guard(send_mutex_);
+            inventory_synced_ = true;
+        }
+        ESP_LOGI(TAG, "[play] inventory content: %" PRId32 "/%" PRId32 " slots parsed",
+                 parsed, count);
+        return true;
+    }
+
+    if (pid == PacketId::PlayClientbound::ContainerSetSlot) {
+        const std::int32_t window_id = ReadVarInt(pkt, off);
+        if (window_id != 0) return true;
+        ReadVarInt(pkt, off);              // state id
+        const std::int16_t slot = ReadInt16(pkt, off);
+        off += 2;
+        SlotReader reader(pkt, off);
+        SlotInfo info{};
+        bool tail_ok = false;
+        // 物品在包尾：组件即使跳不过也无妨，id/count 已到手
+        if (reader.ReadSlot(&info, &tail_ok))
+            StoreInvSlot(slot, info.present ? info.item_id : 0,
+                         info.present ? info.count : 0);
+        return true;
+    }
+
+    if (pid == PacketId::PlayClientbound::SetPlayerInventory) {
+        const std::int32_t slot = ReadVarInt(pkt, off);
+        SlotReader reader(pkt, off);
+        SlotInfo info{};
+        bool tail_ok = false;
+        if (reader.ReadSlot(&info, &tail_ok))
+            StoreInvSlot(slot, info.present ? info.item_id : 0,
+                         info.present ? info.count : 0);
+        return true;
+    }
+
+    if (pid == PacketId::PlayClientbound::SetHeldSlot) {
+        const std::int32_t slot = ReadVarInt(pkt, off);
+        if (slot >= 0 && slot <= 8) {
+            const MutexGuard guard(send_mutex_);
+            held_index_ = static_cast<std::uint8_t>(slot);
+        }
+        return true;
+    }
+
+    return false;
+}
+
+// ── 区块 ─────────────────────────────────────────────────────────────────────
+
+bool MinecraftConnection::CurrentChunk(std::int32_t* cx, std::int32_t* cz) const
+{
+    const MutexGuard guard(send_mutex_);
+    if (!has_position_) return false;
+    *cx = static_cast<std::int32_t>(std::floor(x_ / 16.0));
+    *cz = static_cast<std::int32_t>(std::floor(z_ / 16.0));
+    return true;
+}
+
+/// 流式解压超大压缩帧的前若干字节，窥出 pid + 区块坐标。
+/// 只有「是区块包 && 是 bot 所在区块 && 分配得起」才完整解压返回；否则空
+Bytes MinecraftConnection::TryInflateWantedChunk(const Bytes& frame, const std::size_t off,
+                                                 const std::int32_t uncomp_len)
+{
+    std::int32_t my_cx = 0, my_cz = 0;
+    if (!CurrentChunk(&my_cx, &my_cz)) return {};
+
+    // 窥探头部：pid(VarInt,区块包=1字节) + chunkX(4) + chunkZ(4)
+    std::uint8_t head[16] = {};
+    z_stream zs{};
+    if (inflateInit(&zs) != Z_OK) return {};
+    zs.next_in   = const_cast<Bytef*>(frame.data() + off);
+    zs.avail_in  = static_cast<uInt>(frame.size() - off);
+    zs.next_out  = head;
+    zs.avail_out = sizeof(head);
+    const int zret = inflate(&zs, Z_SYNC_FLUSH);
+    const std::size_t peeked = sizeof(head) - zs.avail_out;
+    inflateEnd(&zs);
+    if ((zret != Z_OK && zret != Z_STREAM_END) || peeked < 12) return {};
+
+    Bytes peek(head, head + peeked);
+    std::size_t po = 0;
+    std::int32_t pid = 0;
+    try {
+        pid = ReadVarInt(peek, po);
+        if (pid != PacketId::PlayClientbound::LevelChunkWithLight) return {};
+        const std::int32_t cx = ReadInt32(peek, po);
+        const std::int32_t cz = ReadInt32(peek, po + 4);
+        if (cx != my_cx || cz != my_cz) return {};
+    } catch (...) {
+        return {};
+    }
+
+    // 命中：完整解压（实体板经 SPIRAM_USE_MALLOC 落到 PSRAM；分配不起就放弃）
+    try {
+        Bytes packet(static_cast<std::size_t>(uncomp_len));
+        uLongf dest_len = static_cast<uLongf>(packet.size());
+        const int z = uncompress(packet.data(), &dest_len,
+                                 frame.data() + off,
+                                 static_cast<uLong>(frame.size() - off));
+        if (z != Z_OK || dest_len != packet.size()) return {};
+        ESP_LOGI(TAG, "[chunk] inflated own-chunk packet (%" PRId32 " B)", uncomp_len);
+        return packet;
+    } catch (const std::bad_alloc&) {
+        ESP_LOGW(TAG, "[chunk] own-chunk packet %" PRId32 " B exceeds free heap, dropped",
+                 uncomp_len);
+        return {};
+    }
+}
+
+namespace {
+
+// 有界游标：解析 sections 缓冲（调色板容器），不抛异常
+struct ChunkCursor {
+    const Bytes& b;
+    std::size_t  pos;
+    bool U8(std::uint8_t* v) { if (pos >= b.size()) return false; *v = b[pos++]; return true; }
+    bool VarInt(std::int32_t* v) {
+        std::uint32_t r = 0;
+        for (unsigned i = 0; i < 5; ++i) {
+            std::uint8_t byte = 0;
+            if (!U8(&byte)) return false;
+            r |= static_cast<std::uint32_t>(byte & 0x7FU) << (7U * i);
+            if ((byte & 0x80U) == 0) { *v = static_cast<std::int32_t>(r); return true; }
+        }
+        return false;
+    }
+    bool Skip(std::size_t n) { if (b.size() - pos < n) return false; pos += n; return true; }
+};
+
+// 1.21.5+：调色板容器的 data 数组无长度前缀，长度按 bpe 推算
+inline std::size_t PalettedLongs(const int bpe, const int entries)
+{
+    const int per_long = 64 / bpe;
+    return static_cast<std::size_t>((entries + per_long - 1) / per_long);
+}
+
+/// 跳过一个调色板容器；threshold = 间接调色板的 bpe 上限（方块 8，生物群系 3）。
+/// want_index >= 0 时顺带取出该索引的值到 *out
+bool WalkPaletted(ChunkCursor& c, const int entries, const int indirect_max,
+                  const int want_index, std::int32_t* out)
+{
+    std::uint8_t bpe = 0;
+    if (!c.U8(&bpe)) return false;
+
+    if (bpe == 0) {                       // 单值调色板
+        std::int32_t value = 0;
+        if (!c.VarInt(&value)) return false;
+        if (want_index >= 0) *out = value;
+        return true;
+    }
+
+    std::int32_t palette[256];
+    std::int32_t palette_len = -1;        // -1 = 直接编码
+    if (bpe <= indirect_max) {            // 间接调色板
+        if (!c.VarInt(&palette_len) || palette_len < 0 || palette_len > 256) return false;
+        for (std::int32_t i = 0; i < palette_len; ++i)
+            if (!c.VarInt(&palette[i])) return false;
+    }
+
+    const int per_long = 64 / bpe;
+    const std::size_t longs = PalettedLongs(bpe, entries);
+    const std::size_t data_start = c.pos;
+    if (!c.Skip(longs * 8)) return false;
+
+    if (want_index >= 0) {
+        const std::size_t li  = static_cast<std::size_t>(want_index) / per_long;
+        const int shift       = (want_index % per_long) * bpe;
+        std::uint64_t word = 0;
+        for (int i = 0; i < 8; ++i)       // 大端 long
+            word = (word << 8U) | c.b[data_start + li * 8 + static_cast<std::size_t>(i)];
+        std::int32_t v = static_cast<std::int32_t>(
+            (word >> static_cast<unsigned>(shift)) & ((1ULL << bpe) - 1));
+        if (palette_len >= 0)
+            v = (v < palette_len) ? palette[v] : 0;
+        if (out != nullptr) *out = v;
+    }
+    return true;
+}
+
+/// 走一个 section（方块计数 + 方块容器 + 生物群系容器）。
+/// want_block >= 0：取出该方块索引的状态 ID
+bool WalkSection(ChunkCursor& c, const int want_block, std::int32_t* out)
+{
+    if (!c.Skip(2)) return false;                       // block count (short)
+    if (!WalkPaletted(c, 4096, 8, want_block, out)) return false;   // 方块
+    return WalkPaletted(c, 64, 3, -1, nullptr);         // 生物群系（仅跳过）
+}
+
+} // namespace
+
+void MinecraftConnection::ParseChunkPacket(const Bytes& pkt, std::size_t off)
+{
+    const std::int32_t cx = ReadInt32(pkt, off);
+    const std::int32_t cz = ReadInt32(pkt, off + 4);
+    off += 8;
+
+    std::int32_t my_cx = 0, my_cz = 0;
+    if (!CurrentChunk(&my_cx, &my_cz) || cx != my_cx || cz != my_cz)
+        return;   // 只缓存自己脚下的区块
+
+    // 跳过 heightmaps（1.21.5+：VarInt 数量 ×（类型 + 长度 + longs））
+    std::int32_t hm_count = ReadVarInt(pkt, off);
+    for (std::int32_t i = 0; i < hm_count; ++i) {
+        ReadVarInt(pkt, off);                            // type
+        const std::int32_t longs = ReadVarInt(pkt, off);
+        if (longs < 0 ||
+            pkt.size() - off < static_cast<std::size_t>(longs) * 8)
+            return;
+        off += static_cast<std::size_t>(longs) * 8;
+    }
+
+    const std::int32_t data_size = ReadVarInt(pkt, off);
+    if (data_size < 0 || pkt.size() - off < static_cast<std::size_t>(data_size))
+        return;
+
+    Bytes data(pkt.begin() + static_cast<std::ptrdiff_t>(off),
+               pkt.begin() + static_cast<std::ptrdiff_t>(off + data_size));
+
+    // 走一遍数一下 section 数，顺带验证格式
+    ChunkCursor cursor{data, 0};
+    std::int32_t sections = 0;
+    while (cursor.pos < data.size() && WalkSection(cursor, -1, nullptr))
+        ++sections;
+    if (sections == 0) return;
+
+    {
+        const MutexGuard guard(send_mutex_);
+        chunk_.known    = true;
+        chunk_.cx       = cx;
+        chunk_.cz       = cz;
+        chunk_.sections = sections;
+        chunk_.data     = std::move(data);
+    }
+    ESP_LOGI(TAG, "[chunk] cached own chunk (%" PRId32 ", %" PRId32 "): %" PRId32
+             " sections, %" PRId32 " B", cx, cz, sections, data_size);
+}
+
+MinecraftConnection::ChunkStatus MinecraftConnection::GetChunkStatus() const
+{
+    const MutexGuard guard(send_mutex_);
+    ChunkStatus st{};
+    st.cached = chunk_.known;
+    if (!chunk_.known) return st;
+    st.cx         = chunk_.cx;
+    st.cz         = chunk_.cz;
+    st.sections   = chunk_.sections;
+    st.base_y     = (chunk_.sections == 24) ? -64 : 0;
+    st.data_bytes = chunk_.data.size();
+    if (has_position_) {
+        const std::int32_t mx = static_cast<std::int32_t>(std::floor(x_ / 16.0));
+        const std::int32_t mz = static_cast<std::int32_t>(std::floor(z_ / 16.0));
+        st.current = (mx == chunk_.cx && mz == chunk_.cz);
+    }
+    return st;
+}
+
+int MinecraftConnection::GetColumnStates(std::uint16_t* out, const int max,
+                                         std::int32_t* base_y) const
+{
+    const MutexGuard guard(send_mutex_);
+    if (!chunk_.known || !has_position_) return 0;
+
+    const std::int32_t mx = static_cast<std::int32_t>(std::floor(x_));
+    const std::int32_t mz = static_cast<std::int32_t>(std::floor(z_));
+    if (static_cast<std::int32_t>(std::floor(x_ / 16.0)) != chunk_.cx ||
+        static_cast<std::int32_t>(std::floor(z_ / 16.0)) != chunk_.cz)
+        return 0;   // 已走出缓存区块
+
+    const int lx = mx & 15;
+    const int lz = mz & 15;
+    *base_y = (chunk_.sections == 24) ? -64 : 0;
+
+    int written = 0;
+    ChunkCursor cursor{chunk_.data, 0};
+    for (std::int32_t s = 0; s < chunk_.sections; ++s) {
+        // 同一 section 内 16 层：每层重走一次代价太高，改为记住 section 起点
+        const std::size_t section_start = cursor.pos;
+        for (int ly = 0; ly < 16 && written < max; ++ly) {
+            ChunkCursor c2{chunk_.data, section_start};
+            std::int32_t state = 0;
+            if (!WalkSection(c2, (ly * 16 + lz) * 16 + lx, &state)) return written;
+            out[written++] = static_cast<std::uint16_t>(state);
+        }
+        if (!WalkSection(cursor, -1, nullptr)) break;   // 推进到下一 section
+    }
+    return written;
+}
+
+void MinecraftConnection::GetInventory(InventoryView* out) const
+{
+    const MutexGuard guard(send_mutex_);
+    out->synced = inventory_synced_;
+    out->held   = held_index_;
+    std::memcpy(out->slots, inventory_, sizeof(inventory_));
+}
+
+void MinecraftConnection::SendHoldSlot(const std::uint8_t slot)
+{
+    if (slot > 8) return;
+    const MutexGuard guard(send_mutex_);
+    Bytes payload;
+    AppendInt16(payload, slot);
+    SendPacket(PacketId::PlayServerbound::SetCarriedItem, payload);
+    held_index_ = slot;   // 客户端主动切换不会收到回显，乐观更新
+    ESP_LOGI(TAG, "[play] held slot -> %u", static_cast<unsigned>(slot));
+}
+
 // ── 状态处理器 ───────────────────────────────────────────────────────────────
 
 void MinecraftConnection::HandleLogin(const std::int32_t pid, const Bytes& pkt,
@@ -830,6 +1218,7 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
                                      std::size_t off)
 {
     if (HandleEntityPacket(pid, pkt, off)) return;
+    if (HandleInventoryPacket(pid, pkt, off)) return;
 
     if (pid == PacketId::PlayClientbound::KeepAlive) {
         const std::int64_t id = ReadInt64(pkt, off);
@@ -907,6 +1296,10 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
         return;
     }
 
+    if (pid == PacketId::PlayClientbound::LevelChunkWithLight) {
+        ParseChunkPacket(pkt, off);
+        return;
+    }
     if (pid == PacketId::PlayClientbound::ChunkBatchStart) return;
     if (pid == PacketId::PlayClientbound::ChunkBatchFinished) {
         Bytes resp;
