@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ESP32-MC-Bot 控制台</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--fg:#1c1e21;--muted:#65707d;--line:#e3e6ea;--accent:#2e7d32;--danger:#c62828}
+@media(prefers-color-scheme:dark){:root{--bg:#14161a;--card:#1d2126;--fg:#e8eaed;--muted:#9aa4af;--line:#2c3138;--accent:#66bb6a;--danger:#ef5350}}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:560px;margin:0 auto;display:grid;gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+h1{font-size:18px;margin:0}
+h1 small{color:var(--muted);font-weight:400;font-size:12px;margin-left:8px}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}
+dt{color:var(--muted)}
+dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#st{font-weight:600}
+.row{display:flex;gap:8px;margin-top:8px}
+input{flex:1;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
+button{padding:8px 14px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;cursor:pointer;white-space:nowrap}
+button.warn{background:var(--danger)}
+#msg{min-height:1.2em;color:var(--muted);font-size:13px;margin:10px 0 0;overflow-wrap:anywhere}
+details{color:var(--muted);font-size:13px;margin-top:10px}
+#log{height:180px;overflow-y:auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+#log .in{color:var(--muted)}
+#log .err{color:var(--danger)}
+</style>
+</head>
+<body>
+<main>
+<div class="card">
+<h1>ESP32-MC-Bot 控制台<small id="who"></small></h1>
+<dl style="margin-top:10px">
+<dt>连接状态</dt><dd id="st">连接设备中…</dd>
+<dt>目标服务器</dt><dd id="server">–</dd>
+<dt>坐标</dt><dd id="pos">–</dd>
+<dt>当前动作</dt><dd id="act">–</dd>
+<dt>设备在线时长</dt><dd id="up">–</dd>
+<dt>接收流量</dt><dd id="rx">–</dd>
+<dt>KeepAlive / Ping</dt><dd id="ka">–</dd>
+<dt>可用堆 / 历史最低</dt><dd id="heap">–</dd>
+</dl>
+</div>
+<div class="card">
+<div class="row"><input id="text" maxlength="250" placeholder="聊天内容或指令"></div>
+<div class="row">
+<button onclick="act('say')">发送聊天</button>
+<button onclick="act('cmd')">发送指令</button>
+<button class="warn" onclick="reconnect()">断线重连</button>
+</div>
+<div class="row">
+<button onclick="walk('north')">北 −Z</button>
+<button onclick="walk('west')">西 −X</button>
+<button onclick="walk('east')">东 +X</button>
+<button onclick="walk('south')">南 +Z</button>
+</div>
+<div class="row">
+<input id="dist" value="1" inputmode="decimal" style="max-width:80px" title="步行距离(格)">
+<button onclick="doJump()">跳跃</button>
+<button onclick="doUse()">使用(右键)</button>
+</div>
+<p id="msg"></p>
+<details><summary>访问令牌</summary>
+<div class="row"><input type="password" id="token" placeholder="CONFIG_MC_HTTP_TOKEN"><button onclick="saveToken()">保存</button></div>
+</details>
+</div>
+<div class="card">
+<div id="log"></div>
+<div class="row"><input id="cli" placeholder="输入命令，help 查看用法" autocomplete="off" spellcheck="false"><button onclick="submitCli()">执行</button></div>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+$('token').value=localStorage.getItem('mcbot_token')||'';
+function saveToken(){localStorage.setItem('mcbot_token',$('token').value);note('令牌已保存');poll();}
+function headers(){const t=$('token').value;return t?{'Authorization':'Bearer '+t}:{};}
+function note(t,bad){const m=$('msg');m.textContent=t;m.style.color=bad?'var(--danger)':'var(--muted)';}
+function fmtUp(s){const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+' 天 ':'')+h+' 时 '+m+' 分';}
+function fmtKiB(k){return k>=1048576?(k/1048576).toFixed(2)+' GiB':k>=1024?(k/1024).toFixed(1)+' MiB':k+' KiB';}
+const STATE={play:'在线（Play）',configuration:'握手中（Configuration）',login:'登录中（Login）',offline:'离线，等待重连'};
+const ACT={idle:'空闲',jump:'跳跃中',walk:'行走中'};
+async function poll(){
+  try{
+    const r=await fetch('/status',{headers:headers()});
+    if(r.status===401){$('st').textContent='需要访问令牌';$('st').style.color='var(--danger)';note('请在下方「访问令牌」中填写 CONFIG_MC_HTTP_TOKEN',1);return;}
+    const s=await r.json();
+    $('st').textContent=STATE[s.state]||s.state;
+    $('st').style.color=s.state==='play'?'var(--accent)':(s.connected?'inherit':'var(--danger)');
+    $('who').textContent=s.username;
+    $('server').textContent=s.server;
+    $('pos').textContent=s.has_pos?s.pos.map(v=>v.toFixed(1)).join(', '):'未同步';
+    $('act').textContent=ACT[s.action]||s.action;
+    $('up').textContent=fmtUp(s.uptime_s);
+    $('rx').textContent=fmtKiB(s.rx_kib);
+    $('ka').textContent=s.keepalives+' / '+s.pings;
+    $('heap').textContent=(s.heap_free/1024).toFixed(0)+' KiB / '+(s.heap_min/1024).toFixed(0)+' KiB';
+  }catch(e){$('st').textContent='设备无响应';$('st').style.color='var(--danger)';}
+}
+async function post(ep,body){
+  try{
+    const r=await fetch('/'+ep,{method:'POST',headers:headers(),body:body||''});
+    return await r.json();
+  }catch(e){return {ok:false,error:'请求失败：'+e.message};}
+}
+const DIRCN={north:'北',south:'南',east:'东',west:'西'};
+async function walk(dir){
+  const d=($('dist').value.trim()||'1');
+  const s=await post('walk',dir+' '+d);
+  note(s.ok?('开始向'+DIRCN[dir]+'步行 '+d+' 格'):s.error,!s.ok);
+}
+async function doJump(){const s=await post('jump');note(s.ok?'跳跃!':s.error,!s.ok);}
+async function doUse(){const s=await post('use');note(s.ok?'已右键使用手持物品':s.error,!s.ok);}
+
+// ── 命令行控制台 ──
+// 解析为 {ep,body}(走 REST)/ {special}(本地命令)/ {err}
+function parseCli(t){
+  if(t[0]==='/')return{ep:'cmd',body:t};
+  const sp=t.indexOf(' ');
+  const head=(sp<0?t:t.slice(0,sp)).toLowerCase();
+  const rest=sp<0?'':t.slice(sp+1).trim();
+  switch(head){
+    case 'say':case 'cmd':
+      return rest?{ep:head,body:rest}:{err:'用法：'+head+' <内容>'};
+    case 'walk':
+      return rest?{ep:'walk',body:rest}:{err:'用法：walk north|south|east|west [距离] 或 walk dx dz'};
+    case 'use':return{ep:'use',body:rest};
+    case 'jump':case 'reconnect':
+      return rest?{err:head+' 不接受参数'}:{ep:head,body:''};
+    case 'status':case 'clear':case 'help':
+      return rest?{err:head+' 不接受参数'}:{special:head};
+    default:return{err:'未知命令：'+head+'，输入 help 查看用法'};
+  }
+}
+const HELP=[
+ 'say <内容>              发送聊天',
+ '/<指令> 或 cmd <指令>   发送指令（如 /spawn）',
+ 'jump                    跳跃',
+ 'walk <方向> [距离]      步行，方向 north/south/east/west 可缩写首字母',
+ 'walk <dx> <dz>          相对位移步行（+X 东，+Z 南），总距离 ≤32 格',
+ 'use                     右键使用手持物品',
+ 'use <x> <y> <z> [face]  对方块右键，face：0下 1上 2北 3南 4西 5东',
+ 'status                  查询状态',
+ 'reconnect               断线重连',
+ 'clear / help            清空输出 / 本帮助'
+];
+function logLine(text,cls){
+  const el=document.createElement('div');
+  el.textContent=text;
+  if(cls)el.className=cls;
+  const lg=$('log');
+  lg.appendChild(el);
+  lg.scrollTop=lg.scrollHeight;
+}
+async function runCli(t){
+  logLine('> '+t,'in');
+  const p=parseCli(t);
+  if(p.err){logLine('✗ '+p.err,'err');return;}
+  if(p.special==='clear'){$('log').textContent='';return;}
+  if(p.special==='help'){HELP.forEach(h=>logLine(h));return;}
+  if(p.special==='status'){
+    try{
+      const r=await fetch('/status',{headers:headers()});
+      const s=await r.json();
+      logLine('状态：'+(STATE[s.state]||s.state)+'｜动作：'+(ACT[s.action]||s.action)
+        +'｜坐标：'+(s.has_pos?s.pos.map(v=>v.toFixed(1)).join(', '):'未同步'));
+      logLine('在线：'+fmtUp(s.uptime_s)+'｜流量：'+fmtKiB(s.rx_kib)
+        +'｜KA/Ping：'+s.keepalives+'/'+s.pings
+        +'｜堆：'+(s.heap_free/1024).toFixed(0)+' KiB');
+    }catch(e){logLine('✗ '+e.message,'err');}
+    return;
+  }
+  const s=await post(p.ep,p.body);
+  if(s.ok)logLine('✓ ok');
+  else logLine('✗ '+(s.error||'失败'),'err');
+}
+const hist=[];let hi=0;
+function submitCli(){
+  const v=$('cli').value;
+  if(!v.trim())return;
+  if(hist[hist.length-1]!==v)hist.push(v);
+  hi=hist.length;
+  $('cli').value='';
+  runCli(v.trim());
+}
+$('cli').addEventListener('keydown',e=>{
+  if(e.key==='Enter')submitCli();
+  else if(e.key==='ArrowUp'){if(hi>0){hi--;$('cli').value=hist[hi];}e.preventDefault();}
+  else if(e.key==='ArrowDown'){
+    if(hi<hist.length-1){hi++;$('cli').value=hist[hi];}
+    else{hi=hist.length;$('cli').value='';}
+    e.preventDefault();
+  }
+});
+logLine('ESP32-MC-Bot 命令行，输入 help 查看可用命令');
+async function act(ep){
+  const text=$('text').value.trim();
+  if(!text){note('请输入内容',1);return;}
+  try{
+    const r=await fetch('/'+ep,{method:'POST',headers:headers(),body:text});
+    const s=await r.json();
+    if(s.ok){note((ep==='say'?'聊天已发送：':'指令已发送：')+text);$('text').value='';}
+    else note(s.error||('HTTP '+r.status),1);
+  }catch(e){note('请求失败：'+e.message,1);}
+}
+async function reconnect(){
+  if(!confirm('确定掐断当前连接并重连？'))return;
+  try{
+    const r=await fetch('/reconnect',{method:'POST',headers:headers()});
+    const s=await r.json();
+    note(s.ok?'已断开，约 5 秒后自动重连':(s.error||('HTTP '+r.status)),!s.ok);
+  }catch(e){note('请求失败：'+e.message,1);}
+}
+$('text').addEventListener('keydown',e=>{if(e.key==='Enter')act('say');});
+poll();setInterval(poll,3000);
+</script>
+</body>
+</html>

@@ -3,8 +3,13 @@ idf_component_register(
         "main.cpp"
         "mc_protocol.cpp"
         "network_init.cpp"
+        "bot_control.cpp"
+        "http_server.cpp"
     INCLUDE_DIRS
         "."
+    # 网页控制台（NUL 结尾文本，经 _binary_index_html_start 引用）
+    EMBED_TXTFILES
+        "index.html"
     REQUIRES
         # 网络基础
         esp_netif
@@ -18,4 +23,7 @@ idf_component_register(
         lwip
         # NVS（存储系统配置）
         nvs_flash
+        # LAN HTTP 控制接口
+        esp_http_server
+        esp_timer
 )

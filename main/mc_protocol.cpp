@@ -119,6 +119,39 @@ std::int64_t ReadInt64(const Bytes& input, const std::size_t offset)
     return static_cast<std::int64_t>(value);
 }
 
+float ReadFloat(const Bytes& input, const std::size_t offset)
+{
+    const std::uint32_t bits = static_cast<std::uint32_t>(ReadInt32(input, offset));
+    float value = 0.0F;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+double ReadDouble(const Bytes& input, const std::size_t offset)
+{
+    static_assert(sizeof(double) == sizeof(std::uint64_t), "64-bit double required");
+    const std::uint64_t bits = static_cast<std::uint64_t>(ReadInt64(input, offset));
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+static void AppendDouble(Bytes& output, const double value)
+{
+    std::uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    AppendInt64(output, static_cast<std::int64_t>(bits));
+}
+
+// Minecraft Position 类型：x/z 各 26 位、y 12 位打包进 int64
+static std::int64_t EncodeBlockPos(const std::int32_t x, const std::int32_t y,
+                                   const std::int32_t z)
+{
+    return ((static_cast<std::int64_t>(x) & 0x3FFFFFFLL) << 38) |
+           ((static_cast<std::int64_t>(z) & 0x3FFFFFFLL) << 12) |
+           (static_cast<std::int64_t>(y) & 0xFFFLL);
+}
+
 Bytes CopyPayload(const Bytes& packet, const std::size_t offset, const std::size_t length)
 {
     if (offset > packet.size() || packet.size() - offset < length)
@@ -173,8 +206,13 @@ namespace PlayServerbound {
     constexpr std::int32_t ChunkBatchReceived = 10;
     constexpr std::int32_t ConfigurationAcknowledged = 15;
     constexpr std::int32_t KeepAlive          = 27;
+    constexpr std::int32_t MovePlayerPos      = 29;
+    constexpr std::int32_t MovePlayerPosRot   = 30;
     constexpr std::int32_t PlayerLoaded       = 43;
     constexpr std::int32_t Pong               = 44;
+    constexpr std::int32_t Swing              = 60;
+    constexpr std::int32_t UseItemOn          = 63;
+    constexpr std::int32_t UseItem            = 64;
 }
 } // namespace PacketId
 
@@ -213,6 +251,13 @@ void TcpSocket::Connect(const std::string& host, const std::uint16_t port)
     tv.tv_sec  = 1;
     tv.tv_usec = 0;
     setsockopt(socket_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    // 发送超时 10 秒：对端假死时 SendAll 不会永久阻塞
+    // （HTTP 注入发送在锁内等待，必须有界）
+    timeval snd_tv{};
+    snd_tv.tv_sec  = 10;
+    snd_tv.tv_usec = 0;
+    setsockopt(socket_, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 }
 
 void TcpSocket::SendAll(const Bytes& bytes)
@@ -265,6 +310,14 @@ void TcpSocket::ReceiveExact(Bytes& output, const std::size_t length,
         throw std::runtime_error("receive interrupted before completion");
 }
 
+void TcpSocket::Shutdown()
+{
+    // 只 shutdown 不 close：fd 的关闭仍归属主任务（析构），
+    // 避免 fd 号被复用后误伤其他连接
+    if (socket_ >= 0)
+        shutdown(socket_, SHUT_RDWR);
+}
+
 bool TcpSocket::IsTimeout()
 {
     return errno == EAGAIN || errno == EWOULDBLOCK;
@@ -280,6 +333,39 @@ void TcpSocket::Close()
 // ════════════════════════════════════════════════════════════════════════════
 // MinecraftConnection 实现
 // ════════════════════════════════════════════════════════════════════════════
+
+namespace {
+struct MutexGuard {
+    explicit MutexGuard(SemaphoreHandle_t mutex) : mutex_(mutex) { xSemaphoreTakeRecursive(mutex_, portMAX_DELAY); }
+    ~MutexGuard() { xSemaphoreGiveRecursive(mutex_); }
+    MutexGuard(const MutexGuard&)            = delete;
+    MutexGuard& operator=(const MutexGuard&) = delete;
+    SemaphoreHandle_t mutex_;
+};
+} // namespace
+
+MinecraftConnection::MinecraftConnection()
+{
+    send_mutex_ = xSemaphoreCreateRecursiveMutex();
+    if (send_mutex_ == nullptr)
+        throw std::runtime_error("failed to create send mutex");
+}
+
+MinecraftConnection::~MinecraftConnection()
+{
+    if (send_mutex_ != nullptr)
+        vSemaphoreDelete(send_mutex_);
+}
+
+const char* MinecraftConnection::StateName() const
+{
+    switch (state_) {
+    case State::Login:         return "login";
+    case State::Configuration: return "configuration";
+    case State::Play:          return "play";
+    }
+    return "unknown";
+}
 
 void MinecraftConnection::Connect(const std::string& host, const std::uint16_t port,
                                   const std::string& username)
@@ -380,6 +466,10 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
 
 void MinecraftConnection::SendPacket(const std::int32_t pid, const Bytes& payload)
 {
+    // 发送互斥锁：本任务与控制任务（HTTP 注入）可能并发调用，
+    // 同时保护 compression_threshold_ 的读取与 wire 写入的原子性
+    const MutexGuard guard(send_mutex_);
+
     Bytes packet;
     AppendVarInt(packet, pid);
     packet.insert(packet.end(), payload.begin(), payload.end());
@@ -462,6 +552,84 @@ void MinecraftConnection::SendChatMessage(const std::string& message)
 }
 
 
+// ── 移动与交互 ───────────────────────────────────────────────────────────────
+
+void MinecraftConnection::StepMove(const double dx, const double dy, const double dz,
+                                   const bool on_ground, const float* yaw_deg)
+{
+    const MutexGuard guard(send_mutex_);
+    if (!has_position_) return;
+
+    x_ += dx;
+    y_ += dy;
+    z_ += dz;
+    if (yaw_deg != nullptr) yaw_ = *yaw_deg;
+
+    Bytes payload;
+    AppendDouble(payload, x_);
+    AppendDouble(payload, y_);
+    AppendDouble(payload, z_);
+    if (yaw_deg != nullptr) {
+        AppendFloat(payload, yaw_);
+        AppendFloat(payload, pitch_);
+    }
+    payload.push_back(on_ground ? 0x01 : 0x00); // flags：bit0 = on_ground
+    SendPacket(yaw_deg != nullptr ? PacketId::PlayServerbound::MovePlayerPosRot
+                                  : PacketId::PlayServerbound::MovePlayerPos,
+               payload);
+}
+
+bool MinecraftConnection::GetPosition(double* x, double* y, double* z) const
+{
+    const MutexGuard guard(send_mutex_);
+    if (!has_position_) return false;
+    *x = x_;
+    *y = y_;
+    *z = z_;
+    return true;
+}
+
+void MinecraftConnection::SendUseItem()
+{
+    const MutexGuard guard(send_mutex_);
+
+    Bytes payload;
+    AppendVarInt(payload, 0);            // hand：主手
+    AppendVarInt(payload, ++sequence_);
+    AppendFloat(payload, yaw_);          // 服务器以此定投掷物/视线方向
+    AppendFloat(payload, pitch_);
+    SendPacket(PacketId::PlayServerbound::UseItem, payload);
+
+    Bytes swing;
+    AppendVarInt(swing, 0);
+    SendPacket(PacketId::PlayServerbound::Swing, swing);
+    ESP_LOGI(TAG, "[play] sent UseItem (main hand)");
+}
+
+void MinecraftConnection::SendUseItemOn(const std::int32_t bx, const std::int32_t by,
+                                        const std::int32_t bz, const std::int32_t face)
+{
+    const MutexGuard guard(send_mutex_);
+
+    Bytes payload;
+    AppendVarInt(payload, 0);                        // hand：主手
+    AppendInt64(payload, EncodeBlockPos(bx, by, bz));
+    AppendVarInt(payload, face);
+    AppendFloat(payload, 0.5F);                      // 命中点取方块面中心
+    AppendFloat(payload, 0.5F);
+    AppendFloat(payload, 0.5F);
+    payload.push_back(0x00);                         // inside_block = false
+    payload.push_back(0x00);                         // world_border_hit = false
+    AppendVarInt(payload, ++sequence_);
+    SendPacket(PacketId::PlayServerbound::UseItemOn, payload);
+
+    Bytes swing;
+    AppendVarInt(swing, 0);
+    SendPacket(PacketId::PlayServerbound::Swing, swing);
+    ESP_LOGI(TAG, "[play] sent UseItemOn (%" PRId32 ", %" PRId32 ", %" PRId32 ") face=%" PRId32,
+             bx, by, bz, face);
+}
+
 // ── 状态处理器 ───────────────────────────────────────────────────────────────
 
 void MinecraftConnection::HandleLogin(const std::int32_t pid, const Bytes& pkt,
@@ -522,6 +690,7 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
         const std::int64_t id = ReadInt64(pkt, off);
         SendPacket(PacketId::PlayServerbound::KeepAlive,
                    CopyPayload(pkt, off, 8));
+        ++keepalive_count_;
         ESP_LOGI(TAG, "[play] KeepAlive %" PRId64 " replied; rcvd %" PRIu64 " KiB; pings %" PRIu64,
                  id, received_wire_bytes_ / 1024ULL, ping_count_);
         return;
@@ -536,10 +705,48 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
     }
     if (pid == PacketId::PlayClientbound::PlayerPosition) {
         const std::int32_t tp_id = ReadVarInt(pkt, off);
+
+        // 772 格式：teleport_id 之后是 位置 3×double、速度 3×double、
+        // yaw/pitch 2×float、相对标志 int32，共 60 字节。
+        // 这是自身坐标的唯一权威来源（区块被丢弃，无世界模型），
+        // 也承担走进墙里之后的服务器纠偏
+        if (pkt.size() - off >= 60) {
+            const double px        = ReadDouble(pkt, off);
+            const double py        = ReadDouble(pkt, off + 8);
+            const double pz        = ReadDouble(pkt, off + 16);
+            const float  pyaw      = ReadFloat(pkt, off + 48);
+            const float  ppitch    = ReadFloat(pkt, off + 52);
+            const std::int32_t rel = ReadInt32(pkt, off + 56);
+
+            const MutexGuard guard(send_mutex_);
+            x_     = (rel & 0x01) ? x_ + px : px;
+            y_     = (rel & 0x02) ? y_ + py : py;
+            z_     = (rel & 0x04) ? z_ + pz : pz;
+            yaw_   = (rel & 0x08) ? yaw_ + pyaw : pyaw;
+            pitch_ = (rel & 0x10) ? pitch_ + ppitch : ppitch;
+            has_position_ = true;
+        }
+
         Bytes resp;
         AppendVarInt(resp, tp_id);
         SendPacket(PacketId::PlayServerbound::AcceptTeleportation, resp);
-        ESP_LOGI(TAG, "[play] teleport %" PRId32 " confirmed", tp_id);
+
+        // 仿原版客户端：确认传送后立刻回报落点，让服务器认可当前坐标
+        if (has_position_) {
+            const MutexGuard guard(send_mutex_);
+            Bytes confirm;
+            AppendDouble(confirm, x_);
+            AppendDouble(confirm, y_);
+            AppendDouble(confirm, z_);
+            AppendFloat(confirm, yaw_);
+            AppendFloat(confirm, pitch_);
+            confirm.push_back(0x00);
+            SendPacket(PacketId::PlayServerbound::MovePlayerPosRot, confirm);
+            ESP_LOGI(TAG, "[play] teleport %" PRId32 " confirmed at (%.1f, %.1f, %.1f)",
+                     tp_id, x_, y_, z_);
+        } else {
+            ESP_LOGI(TAG, "[play] teleport %" PRId32 " confirmed", tp_id);
+        }
         return;
     }
     if (pid == PacketId::PlayClientbound::Login) {

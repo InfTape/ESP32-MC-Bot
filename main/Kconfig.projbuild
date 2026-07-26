@@ -61,4 +61,31 @@ menu "Minecraft AFK 配置"
 
     endif # MC_USE_WIFI
 
+    config MC_HTTP_ENABLE
+        bool "启用 LAN HTTP 控制接口"
+        default y
+        help
+            在局域网内启动一个小型 HTTP 服务器（esp_http_server），
+            提供网页控制台（GET /）与 REST 接口：
+            GET /status、POST /say、POST /cmd、POST /reconnect。
+            局域网内浏览器打开 http://<设备IP>/ 即可控制。
+
+    if MC_HTTP_ENABLE
+
+        config MC_HTTP_PORT
+            int "HTTP 端口"
+            default 80
+            range 1 65535
+
+        config MC_HTTP_TOKEN
+            string "HTTP 访问令牌（留空 = 不鉴权）"
+            default ""
+            help
+                设置后，除网页本身外的所有接口都要求
+                Authorization: Bearer <令牌> 请求头，
+                或 ?token=<令牌> 查询参数。
+                仅在需要把端口暴露到局域网之外时才有必要设置。
+
+    endif # MC_HTTP_ENABLE
+
 endmenu

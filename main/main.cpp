@@ -18,6 +18,8 @@
 
 #include "network_init.hpp"
 #include "mc_protocol.hpp"
+#include "bot_control.hpp"
+#include "http_server.hpp"
 
 static const char* TAG = "main";
 
@@ -57,6 +59,9 @@ static void minecraft_task(void* /*arg*/)
             conn.Connect(CONFIG_MC_HOST,
                          static_cast<std::uint16_t>(CONFIG_MC_PORT),
                          CONFIG_MC_USERNAME);
+            // 声明顺序即注销顺序：reg 后于 conn 构造 → 先于 conn 析构注销，
+            // 保证 HTTP 任务不会拿到正在销毁的连接（异常栈回退同样成立）
+            bot_control::ConnRegistration reg(&conn);
             conn.Run(g_running);
             ESP_LOGI(TAG, "Run loop exited normally");
         } catch (const std::exception& e) {
@@ -95,6 +100,8 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(nvs_err);
 
+    bot_control::Init();
+
     // ── 2. 网络初始化 ────────────────────────────────────────────────────────
     std::string ip_addr;
     try {
@@ -105,6 +112,11 @@ extern "C" void app_main(void)
         ESP_LOGE(TAG, "Halting.");
         return;
     }
+
+#if CONFIG_MC_HTTP_ENABLE
+    http_server_start();
+    ESP_LOGI(TAG, "HTTP 控制台: http://%s:%d/", ip_addr.c_str(), CONFIG_MC_HTTP_PORT);
+#endif
 
     // ── 3. 启动 Minecraft 任务 ───────────────────────────────────────────────
     // 栈大小：16 KB（容纳 STL + zlib + 协议状态机）

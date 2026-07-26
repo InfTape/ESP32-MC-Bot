@@ -1,0 +1,287 @@
+// http_server.cpp ── LAN HTTP 控制接口（esp_http_server）
+//
+// 端点：
+//   GET  /          → 内嵌网页控制台（index.html，编译期打包进固件）
+//   GET  /status    → JSON 运行状态（连接状态 / 堆内存 / 在线时长 / 流量统计）
+//   POST /say       → 请求体 = 聊天内容（UTF-8 纯文本，≤256 字节）
+//   POST /cmd       → 请求体 = 指令（开头的 '/' 可有可无，≤256 字节）
+//   POST /jump      → 跳跃一次（原版跳跃曲线，约 0.6 秒）
+//   POST /walk      → 请求体 = "north|south|east|west [距离]" 或 "dx dz"
+//   POST /use       → 空请求体 = 右键使用手持物品；"x y z [face]" = 对方块右键
+//   POST /reconnect → 掐断当前连接，约 5 秒后自动重连
+//
+// 鉴权（CONFIG_MC_HTTP_TOKEN 非空时，网页本身除外）：
+//   请求头 Authorization: Bearer <token>，或查询参数 ?token=<token>
+//
+// 所有 handler 运行在 httpd 任务内，通过 bot_control 与 mc_afk 任务交互，
+// 不得让 C++ 异常逃逸到 esp_http_server 的 C 代码（bot_control 已全部吃掉）。
+
+#include "http_server.hpp"
+#include "sdkconfig.h"
+
+#if CONFIG_MC_HTTP_ENABLE
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#include "esp_heap_caps.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+
+#include "bot_control.hpp"
+
+static const char* TAG = "http_ctl";
+
+// EMBED_TXTFILES 注入的网页（NUL 结尾）
+extern const char kIndexHtml[] asm("_binary_index_html_start");
+
+// 聊天内容上限：256 字节 UTF-8 必然 ≤ 256 个 UTF-16 单元，
+// 不会触发 Minecraft 协议的 256 字符聊天上限（超限会被服务器踢出）
+static constexpr std::size_t kMaxTextLength = 256;
+
+// ── 通用辅助 ─────────────────────────────────────────────────────────────────
+
+static esp_err_t send_json(httpd_req_t* req, const char* status, const char* json)
+{
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+}
+
+static bool auth_ok(httpd_req_t* req)
+{
+    static constexpr const char* kToken = CONFIG_MC_HTTP_TOKEN;
+    if (kToken[0] == '\0') return true; // 未配置令牌 = 不鉴权
+
+    char header[96] = {};
+    if (httpd_req_get_hdr_value_str(req, "Authorization", header, sizeof(header)) == ESP_OK) {
+        constexpr const char* kPrefix = "Bearer ";
+        if (strncmp(header, kPrefix, strlen(kPrefix)) == 0 &&
+            strcmp(header + strlen(kPrefix), kToken) == 0)
+            return true;
+    }
+
+    char query[128] = {};
+    char value[64]  = {};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "token", value, sizeof(value)) == ESP_OK &&
+        strcmp(value, kToken) == 0)
+        return true;
+
+    return false;
+}
+
+static esp_err_t reject_unauthorized(httpd_req_t* req)
+{
+    return send_json(req, "401 Unauthorized",
+                     "{\"ok\":false,\"error\":\"unauthorized\"}");
+}
+
+/// 读取纯文本请求体到 buf（容量含结尾 NUL）；false = 过长或读取失败
+static bool read_body(httpd_req_t* req, char* buf, const std::size_t buf_size)
+{
+    if (req->content_len >= buf_size) return false;
+    std::size_t received = 0;
+    while (received < req->content_len) {
+        const int n = httpd_req_recv(req, buf + received,
+                                     req->content_len - received);
+        if (n <= 0) return false;
+        received += static_cast<std::size_t>(n);
+    }
+    buf[received] = '\0';
+    return true;
+}
+
+static esp_err_t send_action_result(httpd_req_t* req, const bot_control::SendResult result)
+{
+    switch (result) {
+    case bot_control::SendResult::Ok:
+        return send_json(req, "200 OK", "{\"ok\":true}");
+    case bot_control::SendResult::NotConnected:
+        return send_json(req, "503 Service Unavailable",
+                         "{\"ok\":false,\"error\":\"未连接服务器（正在重连间隙）\"}");
+    case bot_control::SendResult::NotInPlay:
+        return send_json(req, "409 Conflict",
+                         "{\"ok\":false,\"error\":\"尚未进入 Play 状态，稍后再试\"}");
+    case bot_control::SendResult::Busy:
+        return send_json(req, "409 Conflict",
+                         "{\"ok\":false,\"error\":\"动作队列已满（执行中 + 排队 1 个），稍后再试\"}");
+    case bot_control::SendResult::NoPosition:
+        return send_json(req, "409 Conflict",
+                         "{\"ok\":false,\"error\":\"尚未从服务器同步到坐标，稍后再试\"}");
+    case bot_control::SendResult::SendFailed:
+    default:
+        return send_json(req, "502 Bad Gateway",
+                         "{\"ok\":false,\"error\":\"发送失败，连接可能已断开\"}");
+    }
+}
+
+// ── 端点 handler ─────────────────────────────────────────────────────────────
+
+static esp_err_t index_get(httpd_req_t* req)
+{
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_send(req, kIndexHtml, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t status_get(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    const bot_control::Status st = bot_control::GetStatus();
+    const long long uptime_s = esp_timer_get_time() / 1000000LL;
+
+    char json[640];
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"connected\":%s,\"state\":\"%s\",\"action\":\"%s\","
+             "\"has_pos\":%s,\"pos\":[%.2f,%.2f,%.2f],\"uptime_s\":%lld,"
+             "\"heap_free\":%u,\"heap_min\":%u,"
+             "\"rx_kib\":%llu,\"keepalives\":%llu,\"pings\":%llu,"
+             "\"server\":\"%s:%d\",\"username\":\"%s\"}",
+             st.connected ? "true" : "false", st.state, st.action,
+             st.has_pos ? "true" : "false", st.x, st.y, st.z, uptime_s,
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_8BIT)),
+             static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT)),
+             static_cast<unsigned long long>(st.rx_bytes / 1024ULL),
+             static_cast<unsigned long long>(st.keepalives),
+             static_cast<unsigned long long>(st.pings),
+             CONFIG_MC_HOST, CONFIG_MC_PORT, CONFIG_MC_USERNAME);
+    return send_json(req, "200 OK", json);
+}
+
+static esp_err_t text_post(httpd_req_t* req, const bool as_command)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    char body[kMaxTextLength + 1];
+    if (!read_body(req, body, sizeof(body)))
+        return send_json(req, "413 Payload Too Large",
+                         "{\"ok\":false,\"error\":\"内容过长（上限 256 字节）或读取失败\"}");
+    if (body[0] == '\0')
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"请求体为空\"}");
+
+    const auto result = as_command ? bot_control::Command(body)
+                                   : bot_control::Say(body);
+    return send_action_result(req, result);
+}
+
+static esp_err_t say_post(httpd_req_t* req) { return text_post(req, false); }
+static esp_err_t cmd_post(httpd_req_t* req) { return text_post(req, true);  }
+
+static esp_err_t jump_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+    return send_action_result(req, bot_control::Jump());
+}
+
+/// "north|south|east|west [距离]"（方向词可缩写为首字母）或 "dx dz"
+static bool parse_walk(const char* body, double* dx, double* dz)
+{
+    char   word[16] = {};
+    double a = 0.0, b = 0.0;
+
+    if (sscanf(body, "%lf %lf", &a, &b) == 2) {
+        *dx = a;
+        *dz = b;
+    } else if (sscanf(body, "%15s %lf", word, &a) >= 1) {
+        const double dist = (sscanf(body, "%*s %lf", &a) == 1) ? a : 1.0;
+        // Minecraft 坐标系：北 = -Z，南 = +Z，东 = +X，西 = -X
+        if      (strcmp(word, "north") == 0 || strcmp(word, "n") == 0) { *dx = 0;     *dz = -dist; }
+        else if (strcmp(word, "south") == 0 || strcmp(word, "s") == 0) { *dx = 0;     *dz = dist;  }
+        else if (strcmp(word, "east")  == 0 || strcmp(word, "e") == 0) { *dx = dist;  *dz = 0;     }
+        else if (strcmp(word, "west")  == 0 || strcmp(word, "w") == 0) { *dx = -dist; *dz = 0;     }
+        else return false;
+    } else {
+        return false;
+    }
+
+    const double total = std::sqrt(*dx * *dx + *dz * *dz);
+    return std::isfinite(total) && total > 1e-6 && total <= bot_control::kMaxWalkDistance;
+}
+
+static esp_err_t walk_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    char body[64];
+    if (!read_body(req, body, sizeof(body)) || body[0] == '\0')
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"格式：north|south|east|west [距离] 或 dx dz\"}");
+
+    double dx = 0.0, dz = 0.0;
+    if (!parse_walk(body, &dx, &dz))
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"无法解析，或总距离超出 0~32 格\"}");
+    return send_action_result(req, bot_control::Walk(dx, dz));
+}
+
+static esp_err_t use_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    char body[64];
+    if (!read_body(req, body, sizeof(body)))
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"请求体过长\"}");
+
+    if (body[0] == '\0')  // 空请求体 = 右键使用手持物品
+        return send_action_result(req, bot_control::UseItem());
+
+    int x = 0, y = 0, z = 0, face = 1;
+    const int matched = sscanf(body, "%d %d %d %d", &x, &y, &z, &face);
+    if (matched < 3 || face < 0 || face > 5)
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"格式：空 = 右键手持物；或 x y z [face 0-5]\"}");
+    return send_action_result(req, bot_control::UseOnBlock(x, y, z, face));
+}
+
+static esp_err_t reconnect_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    if (!bot_control::RequestReconnect())
+        return send_json(req, "503 Service Unavailable",
+                         "{\"ok\":false,\"error\":\"当前没有活跃连接\"}");
+    ESP_LOGW(TAG, "reconnect requested via HTTP");
+    return send_json(req, "200 OK", "{\"ok\":true}");
+}
+
+// ── 启动 ─────────────────────────────────────────────────────────────────────
+
+void http_server_start()
+{
+    httpd_config_t config  = HTTPD_DEFAULT_CONFIG();
+    config.server_port     = CONFIG_MC_HTTP_PORT;
+    config.stack_size      = 8192;   // handler 内有 640B JSON + 257B body 缓冲
+    config.lru_purge_enable = true;
+    config.max_uri_handlers = 12;
+
+    httpd_handle_t server = nullptr;
+    const esp_err_t err = httpd_start(&server, &config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
+        return;
+    }
+
+    static const httpd_uri_t kRoutes[] = {
+        { .uri = "/",          .method = HTTP_GET,  .handler = index_get,     .user_ctx = nullptr },
+        { .uri = "/status",    .method = HTTP_GET,  .handler = status_get,    .user_ctx = nullptr },
+        { .uri = "/say",       .method = HTTP_POST, .handler = say_post,      .user_ctx = nullptr },
+        { .uri = "/cmd",       .method = HTTP_POST, .handler = cmd_post,      .user_ctx = nullptr },
+        { .uri = "/jump",      .method = HTTP_POST, .handler = jump_post,     .user_ctx = nullptr },
+        { .uri = "/walk",      .method = HTTP_POST, .handler = walk_post,     .user_ctx = nullptr },
+        { .uri = "/use",       .method = HTTP_POST, .handler = use_post,      .user_ctx = nullptr },
+        { .uri = "/reconnect", .method = HTTP_POST, .handler = reconnect_post, .user_ctx = nullptr },
+    };
+    for (const httpd_uri_t& route : kRoutes)
+        ESP_ERROR_CHECK(httpd_register_uri_handler(server, &route));
+
+    ESP_LOGI(TAG, "HTTP 控制台已启动，端口 %d", CONFIG_MC_HTTP_PORT);
+}
+
+#endif // CONFIG_MC_HTTP_ENABLE
