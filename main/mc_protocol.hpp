@@ -1,5 +1,5 @@
 #pragma once
-// mc_protocol.hpp ── Minecraft Java 1.21.7/1.21.8 协议层（ESP32-S3 移植版）
+// mc_protocol.hpp ── Minecraft Java 1.21.11 协议层（ESP32-S3 移植版）
 //
 // 移植说明：
 //   - 平台无关的协议逻辑与 PC 版完全一致（VarInt、压缩帧、状态机）
@@ -21,8 +21,8 @@ namespace mc {
 // 字节缓冲区类型别名
 using Bytes = std::vector<std::uint8_t>;
 
-// 协议版本（Minecraft Java 1.21.7 / 1.21.8）
-inline constexpr std::int32_t kProtocolVersion = 772;
+// 协议版本（Minecraft Java 1.21.11）
+inline constexpr std::int32_t kProtocolVersion = 774;
 
 // ── 编码工具函数 ──────────────────────────────────────────────────────────────
 
@@ -97,9 +97,16 @@ public:
     void SendChatCommand(const std::string& command);
     void SendChatMessage(const std::string& message);
 
-    /// 相对位移一步并回报服务器（航位推算，无碰撞检测，依赖服务器传送纠偏）。
-    /// yaw_deg 非空 → 带转向（MovePlayerPosRot），空 → 仅位置（MovePlayerPos）。
-    /// 位置未同步时静默忽略。
+    /// 发送一个完整的 1.21.11 客户端 tick：
+    ///   Player Input（仅在按键变化时）→ 可选 Move Player → Client Tick End。
+    /// input_flags 位定义：0 前、1 后、2 左、3 右、4 跳、5 潜行、6 冲刺。
+    /// send_position=false 时只处理输入并发送 Tick End。
+    void SendMovementTick(std::uint8_t input_flags, bool send_position,
+                          double dx, double dy, double dz, bool on_ground,
+                          const float* yaw_deg);
+
+    /// 相对位移一步并回报服务器。通常应通过 SendMovementTick 调用，确保 tick
+    /// 边界和 Player Input 完整；保留此接口供协议内部复用。
     void StepMove(double dx, double dy, double dz, bool on_ground, const float* yaw_deg);
 
     /// 右键使用手持物品（吃喝/掷物等，含挥手动画）
@@ -216,6 +223,7 @@ private:
     // 自身跟踪状态（读写均在 send_mutex_ 内：mc_afk 任务传送纠偏 vs 移动任务步进）
     double        x_ = 0.0, y_ = 0.0, z_ = 0.0;
     float         yaw_ = 0.0F, pitch_ = 0.0F;
+    std::uint8_t  last_player_input_flags_ = 0;
     std::int32_t  sequence_ = 0;   // 方块交互包的 sequence 计数器
 
     // 实体追踪（send_mutex_ 内读写）。living = 出现过朝向证据 = 可攻击

@@ -83,7 +83,7 @@ static void minecraft_task(void* /*arg*/)
 extern "C" void app_main(void)
 {
     ESP_LOGI(TAG, "=== Minecraft AFK ESP32-S3 ===");
-    ESP_LOGI(TAG, "Protocol version: 772 (Java 1.21.7/1.21.8)");
+    ESP_LOGI(TAG, "Protocol version: 774 (Java 1.21.11)");
     ESP_LOGI(TAG, "Max frame: %d bytes", CONFIG_MC_MAX_FRAME_LENGTH);
 #if CONFIG_MC_USE_WIFI
     ESP_LOGI(TAG, "Network: Wi-Fi STA  SSID: %s", CONFIG_MC_WIFI_SSID);

@@ -1,7 +1,7 @@
 // slot_reader.cpp ── Slot 解析与组件跳过实现
 //
-// 组件 ID 与线格式依据：minecraft-data data/pc/1.21.8/protocol.json
-// 的 SlotComponentType 映射与 SlotComponent 定义（协议 772）。
+// 组件 ID 与线格式依据：minecraft-data data/pc/1.21.11/protocol.json
+// 的 SlotComponentType 映射与 SlotComponent 定义（协议 774）。
 
 #include "slot_reader.hpp"
 
@@ -153,42 +153,80 @@ bool SlotReader::SkipComponent(const std::int32_t type, const int depth)
         if (!U8(&has)) return false;
         return has == 0 || SkipString();
     };
+    auto skip_properties = [this, &skip_optional_string]() -> bool {
+        std::int32_t n = 0;
+        if (!VarInt(&n) || n < 0 || n > 64) return false;
+        for (std::int32_t i = 0; i < n; ++i)
+            if (!SkipString() || !SkipString() || !skip_optional_string())
+                return false;
+        return true;
+    };
+    auto skip_sound_holder = [this]() -> bool {
+        // registryEntryHolder: non-zero = registry id + 1; zero = inline sound event.
+        std::int32_t holder = 0;
+        if (!VarInt(&holder)) return false;
+        if (holder != 0) return true;
+        if (!SkipString()) return false;
+        std::uint8_t fixed_range = 0;
+        return U8(&fixed_range) && (fixed_range == 0 || Skip(4));
+    };
+    auto skip_optional_sound_holder = [this, &skip_sound_holder]() -> bool {
+        std::uint8_t has = 0;
+        return U8(&has) && (has == 0 || skip_sound_holder());
+    };
+    auto skip_optional_kinetic_condition = [this]() -> bool {
+        std::uint8_t has = 0;
+        std::int32_t ticks = 0;
+        return U8(&has) &&
+               (has == 0 || (VarInt(&ticks) && Skip(8)));
+    };
 
     switch (type) {
-    // VarInt：max_stack_size(1) max_damage(2) damage(3) rarity(9) repair_cost(16)
-    //   enchantable(27) map_id(37) map_post_processing(39) ominous_bottle(54)
-    //   base_color(64) 以及 72-85、87-88、90-95 的生物变体
-    case 1: case 2: case 3: case 9: case 16: case 27: case 37: case 39:
-    case 54: case 64:
-    case 72: case 73: case 74: case 75: case 76: case 77: case 78: case 79:
-    case 80: case 81: case 82: case 83: case 84: case 85: case 87: case 88:
-    case 90: case 91: case 92: case 93: case 94: case 95:
+    // VarInt：基础数值、附魔/地图参数，以及使用直接 registry id 的生物变体。
+    case 1: case 2: case 3: case 12: case 19: case 31: case 44: case 46:
+    case 61: case 71:
+    case 79: case 80: case 81: case 82: case 83: case 84: case 85: case 86:
+    case 87: case 88: case 89: case 90: case 91: case 92: case 95: case 96:
+    case 98: case 99: case 100: case 101: case 102: case 103:
         return VarInt(&v);
 
-    // 空载荷：unbreakable(4) creative_slot_lock(17) intangible_projectile(19) glider(30)
-    case 4: case 17: case 19: case 30:
+    // 空载荷：unbreakable / creative_slot_lock / intangible_projectile / glider
+    case 4: case 20: case 22: case 34:
         return true;
 
-    case 18:                              // enchantment_glint_override：bool
+    case 21:                              // enchantment_glint_override：bool
         return Skip(1);
 
-    // 4 字节：dyed_color(35) map_color(36) potion_duration_scale(43,f32)
-    case 35: case 36: case 43:
+    // 4 字节：minimum_attack_charge / dyed_color / map_color / potion_duration_scale
+    case 7: case 42: case 43: case 50:
         return Skip(4);
 
-    // 字符串：item_model(7) damage_resistant(24) tooltip_style(31)
-    //   provides_banner_patterns(56) note_block_sound(62)
-    case 7: case 24: case 31: case 56: case 62:
+    // 字符串：item_model / damage_resistant / tooltip_style /
+    //   provides_banner_patterns / note_block_sound
+    case 10: case 27: case 35: case 63: case 69:
         return SkipString();
 
-    // NBT：custom_data(0) custom_name(5) item_name(6) map_decorations(38)
-    //   debug_stick_state(48) entity_data(49) bucket_entity_data(50)
-    //   block_entity_data(51) recipes(57) lock(69) container_loot(70)
-    case 0: case 5: case 6: case 38: case 48: case 49: case 50: case 51:
-    case 57: case 69: case 70:
+    // 直接 NBT：custom_data / custom_name / item_name / map_decorations /
+    //   debug_stick_state / bucket_entity_data / recipes / lock / container_loot
+    case 0: case 6: case 9: case 45: case 55: case 57: case 64: case 76:
+    case 77:
         return SkipNbt(0);
 
-    case 8: {                             // lore：n × NBT
+    case 5:                               // use_effects：bool + bool + f32
+        return Skip(6);
+
+    case 8: {                             // damage_type
+        std::uint8_t has_holder = 0;
+        if (!U8(&has_holder)) return false;
+        if (has_holder == 0) return SkipString();
+        std::int32_t holder = 0;
+        if (!VarInt(&holder)) return false;
+        if (holder != 0) return true;
+        // Inline DamageTypeData: msgId, scaling, exhaustion, effects, deathMessageType.
+        return SkipString() && VarInt(&v) && Skip(4) && VarInt(&v) && VarInt(&v);
+    }
+
+    case 11: {                            // lore：n × NBT
         std::int32_t n = 0;
         if (!VarInt(&n) || n < 0 || n > 256) return false;
         for (std::int32_t i = 0; i < n; ++i)
@@ -196,12 +234,11 @@ bool SlotReader::SkipComponent(const std::int32_t type, const int depth)
         return true;
     }
 
-    // n × (VarInt, VarInt)：enchantments(10) stored_enchantments(34)
-    //   suspicious_stew_effects(44)
-    case 10: case 34: case 44:
+    // n × (VarInt, VarInt)：enchantments / stored_enchantments / suspicious_stew_effects
+    case 13: case 41: case 51:
         return skip_varint_pairs();
 
-    case 13: {                            // attribute_modifiers
+    case 16: {                            // attribute_modifiers
         std::int32_t n = 0;
         if (!VarInt(&n) || n < 0 || n > 64) return false;
         for (std::int32_t i = 0; i < n; ++i) {
@@ -214,7 +251,7 @@ bool SlotReader::SkipComponent(const std::int32_t type, const int depth)
         return true;
     }
 
-    case 15: {                            // tooltip_display：bool + n × VarInt
+    case 18: {                            // tooltip_display：bool + n × VarInt
         std::uint8_t b = 0;
         std::int32_t n = 0;
         if (!U8(&b) || !VarInt(&n) || n < 0 || n > 128) return false;
@@ -223,14 +260,32 @@ bool SlotReader::SkipComponent(const std::int32_t type, const int depth)
         return true;
     }
 
-    case 20:                              // food：VarInt + f32 + bool
+    case 23:                              // food：VarInt + f32 + bool
         return VarInt(&v) && Skip(5);
 
-    case 22:                              // use_remainder：嵌套 Slot
+    case 25:                              // use_remainder：嵌套 Slot
         return SkipSlot(depth + 1);
 
-    // n × Slot：charged_projectiles(40) bundle_contents(41) container(66)
-    case 40: case 41: case 66: {
+    case 30:                              // attack_range：6 × f32
+        return Skip(24);
+
+    case 38:                              // piercing_weapon
+        return Skip(2) && skip_optional_sound_holder() &&
+               skip_optional_sound_holder();
+
+    case 39:                              // kinetic_weapon
+        return VarInt(&v) && VarInt(&v) &&
+               skip_optional_kinetic_condition() &&
+               skip_optional_kinetic_condition() &&
+               skip_optional_kinetic_condition() &&
+               Skip(8) && skip_optional_sound_holder() &&
+               skip_optional_sound_holder();
+
+    case 40:                              // swing_animation：type + duration
+        return VarInt(&v) && VarInt(&v);
+
+    // n × Slot：charged_projectiles / bundle_contents / container
+    case 47: case 48: case 73: {
         std::int32_t n = 0;
         if (!VarInt(&n) || n < 0 || n > 256) return false;
         for (std::int32_t i = 0; i < n; ++i)
@@ -238,7 +293,7 @@ bool SlotReader::SkipComponent(const std::int32_t type, const int depth)
         return true;
     }
 
-    case 42: {                            // potion_contents
+    case 49: {                            // potion_contents
         std::uint8_t has = 0;
         if (!U8(&has)) return false;                     // potionId?
         if (has != 0 && !VarInt(&v)) return false;
@@ -249,20 +304,31 @@ bool SlotReader::SkipComponent(const std::int32_t type, const int depth)
         return skip_optional_string();                   // customName?
     }
 
-    case 61: {                            // profile（玩家头颅）
-        if (!skip_optional_string()) return false;       // name?
-        std::uint8_t has = 0;
-        if (!U8(&has)) return false;                     // uuid?
-        if (has != 0 && !Skip(16)) return false;
-        std::int32_t n = 0;
-        if (!VarInt(&n) || n < 0 || n > 16) return false;
-        for (std::int32_t i = 0; i < n; ++i)
-            if (!SkipString() || !SkipString() || !skip_optional_string())
-                return false;
-        return true;
+    case 56: case 58:                     // entity_data / block_entity_data
+        return VarInt(&v) && SkipNbt(0);
+
+    case 68: {                            // profile（1.21.11 ResolvableProfile）
+        std::int32_t profile_type = 0;
+        if (!VarInt(&profile_type)) return false;
+        if (profile_type == 0) {           // partial
+            if (!skip_optional_string()) return false;
+            std::uint8_t has_uuid = 0;
+            if (!U8(&has_uuid) || (has_uuid != 0 && !Skip(16)) ||
+                !skip_properties()) return false;
+        } else if (profile_type == 1) {    // complete
+            if (!Skip(16) || !SkipString() || !skip_properties()) return false;
+        } else {
+            return false;
+        }
+
+        // PlayerSkinPatch: body?, cape?, elytra?, model?
+        if (!skip_optional_string() || !skip_optional_string() ||
+            !skip_optional_string()) return false;
+        std::uint8_t has_model = 0;
+        return U8(&has_model) && (has_model == 0 || VarInt(&v));
     }
 
-    case 65: {                            // pot_decorations：n × VarInt
+    case 72: {                            // pot_decorations：n × VarInt
         std::int32_t n = 0;
         if (!VarInt(&n) || n < 0 || n > 8) return false;
         for (std::int32_t i = 0; i < n; ++i)
@@ -298,8 +364,8 @@ bool SlotReader::ReadSlotInternal(SlotInfo* info, bool* tail_ok, const int depth
 
     std::int32_t item_id = 0, adds = 0, removes = 0;
     if (!VarInt(&item_id) || item_id < 0 || item_id >= 65536) return false;
-    if (!VarInt(&adds) || adds < 0 || adds > 96) return false;
-    if (!VarInt(&removes) || removes < 0 || removes > 96) return false;
+    if (!VarInt(&adds) || adds < 0 || adds > 104) return false;
+    if (!VarInt(&removes) || removes < 0 || removes > 104) return false;
 
     info->present = true;
     info->item_id = item_id;

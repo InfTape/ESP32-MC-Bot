@@ -1,11 +1,11 @@
 # ESP32-MC-Bot
 
 [![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v5.4%2B-blue.svg)](https://docs.espressif.com/projects/esp-idf/zh_CN/latest/esp32s3/)
-[![Minecraft Protocol](https://img.shields.io/badge/Minecraft-1.21.x%20(Protocol%20772)-green.svg)](https://minecraft.wiki/w/Protocol_version)
+[![Minecraft Protocol](https://img.shields.io/badge/Minecraft-1.21.11%20(Protocol%20774)-green.svg)](https://minecraft.wiki/w/Protocol_version)
 [![Target](https://img.shields.io/badge/Target-ESP32--S3-orange.svg)]()
 [![License](https://img.shields.io/badge/License-MIT-purple.svg)]()
 
-**ESP32-MC-Bot** 是一个运行在 **ESP32-S3** 单片机上的高性能、超低功耗 Minecraft 24/7 全自动挂机机器人。它完整实现了 Minecraft Java 1.21.x (协议版本 772) 的底层网络协议与加密解密，支持全自动密码登录、跨服传送挂机、智能数据过滤以及无限断线重连，让你彻底告别开电脑挂机的电费和高资源占用！
+**ESP32-MC-Bot** 是一个运行在 **ESP32-S3** 单片机上的高性能、超低功耗 Minecraft 24/7 全自动挂机机器人。它实现了 Minecraft Java 1.21.11（协议版本 774）所需的底层网络协议与加密解密，支持全自动密码登录、跨服传送挂机、智能数据过滤以及无限断线重连，让你彻底告别开电脑挂机的电费和高资源占用！
 
 ---
 
@@ -72,16 +72,40 @@ idf.py -p COM3 flash monitor
 
 如果你手头暂时没有开发板，项目自带了完整的 QEMU 模拟环境及虚拟以太网（OpenEth）配置，可以直接在电脑上全真模拟运行！
 
-#### 1. 切换为 QEMU 预设配置
-我们已经准备好了 `sdkconfig.defaults.qemu` 配置文件，直接在 PowerShell 运行下面一条命令即可一键启动模拟器中的 Bot：
+#### 1. 安装 ESP-IDF 推荐的 Xtensa QEMU
 
 ```powershell
-# 编译并启动 QEMU 无图形控制台挂机
-& "$env:USERPROFILE\.espressif\tools\qemu-xtensa\esp_develop_9.0.0_20240606\qemu\bin\qemu-system-xtensa.exe" -nographic -machine esp32s3 -drive file=build/merged_flash.bin,if=mtd,format=raw -nic user,model=open_eth
+python "$env:IDF_PATH/tools/idf_tools.py" install qemu-xtensa
+# 安装后重新导入环境，让 qemu-system-xtensa 进入 PATH
+. "$env:IDF_PATH/export.ps1"
+```
+
+#### 2. 使用独立配置构建 QEMU 固件
+
+`build-qemu` 与真机的 `build` / `sdkconfig` 隔离，不会覆盖 Wi-Fi 和 PSRAM 配置：
+
+```powershell
+idf.py -B build-qemu `
+  -DSDKCONFIG=build-qemu/sdkconfig `
+  '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.qemu' `
+  set-target esp32s3 build
+
+idf.py -B build-qemu qemu
 ```
 
 启动后即可看到终端实时打印 Minecraft 协议登录流程与 KeepAlive 回复记录。
 *(退出提示：按住键盘 `Ctrl + A` 松开，再按一下 `X` 键即可退出模拟器)*
+
+QEMU 可以验证固件启动、任务调度、OpenEth 和协议连接流程，但不能代替带 Grim 的测试服务器验证反作弊判定。
+
+### 平地移动回归测试
+
+无需开发板即可检查原版起步加速曲线、停止位置误差，以及协议 774 的
+`Player Input → Move Player → Client Tick End` 包序：
+
+```powershell
+python -m unittest discover -s tests -v
+```
 
 ---
 
@@ -130,13 +154,13 @@ curl -X POST http://192.168.1.50/reconnect
 
 聊天/指令仅在进入 Play 状态后可用（否则返回 409）；重连间隙返回 503；移动类动作（跳跃/步行）由独立任务串行执行，执行中可再排队 1 个，队列满返回 409。
 
-**移动模型说明**：本项目为省内存刻意丢弃区块数据（不同于 Botcraft 那类带完整物理引擎的方案），因此移动采用**航位推算**——以服务器传送包同步到的坐标为基准，按原版步速（4.317 格/秒）与原版跳跃曲线逐 tick（50ms）上报位置，不做碰撞检测。撞墙/踩空时服务器会用传送包把 bot 拉回正确位置，固件会自动确认并重新对准。适合平地短途走位（挪到按钮前、踩踏板等），不适合跑图导航。`/use` 指定方块时注意服务器有约 4.5 格的触及距离校验。
+**移动模型说明**：为适配 Minecraft 1.21.11 与 Grim 的客户端 tick 校验，固件按 20 Hz 发送 `Player Input → Move Player → Client Tick End`，并在普通方块上模拟原版启动加速、地面惯性与松键滑行；末步只选择物理可达的位置，不再强行截断到任意坐标。因此短距离命令的实际落点可能与请求值有少量偏差。为节省单片机内存，本项目仍不实现完整碰撞引擎，只保证**无遮挡、无高差、默认移动属性的平地**；墙体、边缘、冰/灵魂沙/液体、速度效果与击退不在兼容范围。跳跃使用无遮挡且同高落地的原版曲线。`/use` 指定方块时注意服务器有约 4.5 格的触及距离校验。
 
-**背包解析说明**：1.20.5 起物品槽携带变长无前缀的「数据组件」（附魔/耐久/改名等 96 种）。固件内置组件跳过器（覆盖 80+ 种，含完整网络 NBT 跳过与嵌套容器递归；线格式取自 minecraft-data 1.21.8 权威定义），遇到不认识的复杂组件时**只放弃当前包的剩余槽位**——包有长度框定，协议流永不错位，且该槽的物品 ID/数量仍然有效；之后服务器发来的单槽更新包（物品在包尾，无需跳组件）会逐步补全。物品名称表（1416 项，`item_names.inc`，约 28 KB rodata）由 PrismarineJS/minecraft-data `data/pc/1.21.8/items.json` 生成。网页背包每 3 秒刷新，快捷栏点击即切主手；命令行对应 `inv` 与 `hold <0-8>`。
+**背包解析说明**：1.20.5 起物品槽携带变长无前缀的「数据组件」；1.21.11 的注册表共有 104 项。固件的组件跳过器已按协议 774 重排并覆盖常见组件，包含完整网络 NBT 跳过、嵌套容器递归，以及 1.21.11 新增的武器/使用效果和可解析玩家资料结构。遇到未覆盖的复杂组件时**只放弃当前包的剩余槽位**——包有长度框定，协议流永不错位，且该槽的物品 ID/数量仍然有效；之后服务器发来的单槽更新包（物品在包尾，无需跳组件）会逐步补全。物品名称表（1505 项，`item_names.inc`）由 PrismarineJS/minecraft-data `data/pc/1.21.11/items.json` 生成。网页背包每 3 秒刷新，快捷栏点击即切主手；命令行对应 `inv` 与 `hold <0-8>`。
 
 **三维视图说明**：网页控制台内置一个**零依赖**的自由视角体素渲染器（约 200 行 canvas 2D，未引入 three.js 之类外部库），展示 bot 所在区块的一段 Y 窗口（默认以 bot 为中心 24 层）。正交投影带连续 yaw / 俯仰两个自由度：鼠标或单指拖动旋转俯仰（水平拖 = 绕竖轴转，竖直拖 = 俯仰 8.6°–77°），滚轮或双指捏合缩放，「转 90°」按钮吸附到最近正方向（兼作摆正）；画家算法按 `进深 + y·tan(俯仰)` 排序，每块只画顶面与两个朝向相机的侧面，侧面亮度随法线屏幕朝向连续变化，底层四周标注罗盘方位（与 walk 命令方向一致），红色线框标记 bot 位置。渲染完全发生在浏览器：ESP32 只通过 `/blocks` 流式吐出方块状态 ID（512 字节层缓冲循环发送，**固件零新增常驻内存**），24 层数据仅 12 KB 传输量；配色由方块名按族启发式生成（草绿/石灰/木棕/矿石特配等，未知方块名称哈希兜底）。空气与六面被包裹的方块在浏览器侧剔除后再绘制。
 
-**区块读取说明**：区块包动辄数百 KB（大头是光照数据），历史版本为省内存一律丢弃。现在改为：超大压缩帧先**流式解压前 16 字节**窥探包 ID 与区块坐标——只有当它正是 bot 所在的区块、且内存分配得起时才完整解压（实体板经 PSRAM 无压力；无 PSRAM 时超出可用堆则放弃并记日志），其余照旧丢弃。命中后仅保留 sections 原始缓冲（典型 20-80 KB），方块按需从调色板解码（支持单值/间接/直接三种编码，1.21.5+ 无长度前缀格式）。方块状态 ID→名称表（1105 项，`block_states.inc`）由 minecraft-data `blocks.json` 生成。只缓存**一个**区块：走出该区块后数据失效（协议无重发机制），重连即可重新获取；方块更新包暂不回写，缓存是加载时刻的快照。网页「所在区块」卡片与命令行 `chunk` 展示方块柱连续段与脚下方块。
+**区块读取说明**：区块包动辄数百 KB（大头是光照数据），历史版本为省内存一律丢弃。现在改为：超大压缩帧先**流式解压前 16 字节**窥探包 ID 与区块坐标——只有当它正是 bot 所在的区块、且内存分配得起时才完整解压（实体板经 PSRAM 无压力；无 PSRAM 时超出可用堆则放弃并记日志），其余照旧丢弃。命中后仅保留 sections 原始缓冲（典型 20-80 KB），方块按需从调色板解码（支持单值/间接/直接三种编码，1.21.5+ 无长度前缀格式）。方块状态 ID→名称表（1166 项，`block_states.inc`，最大状态 ID 29670）由 minecraft-data 1.21.11 `blocks.json` 生成；物品/方块表均可用 `node tools/generate_protocol_tables.mjs <minecraft-data/data/pc/1.21.11>` 重建。只缓存**一个**区块：走出该区块后数据失效（协议无重发机制），重连即可重新获取；方块更新包暂不回写，缓存是加载时刻的快照。网页「所在区块」卡片与命令行 `chunk` 展示方块柱连续段与脚下方块。
 
 **攻击目标选择说明**：固件内置轻量实体追踪器（解析生成/移动/传送/移除包；视距为 2，服务器只同步附近实体，内存占用极小）。`/attack` 只攻击有「朝向证据」的实体——收到过头部转动或带转向移动包的才算活体；物品、经验球、箭矢永远不发这类包，而原版服务器对攻击它们的处理是**直接踢出**，此过滤即为防踢。副作用是完全静止不动的生物可能暂时不被识别为活体（动一下就会被标记）。触及距离按原版近战 3 格判定。
 
@@ -155,7 +179,7 @@ ESP32-MC-Bot/
 ├── sdkconfig.defaults.qemu    # 电脑 QEMU 仿真覆盖配置（使用 OpenEth 虚拟以太网）
 └── main/
     ├── main.cpp               # 程序入口 app_main、自动断线重连外层循环与任务调度
-    ├── mc_protocol.hpp / .cpp # Minecraft 1.21.x (772) 底层协议解包/打包/Zlib解压与过滤逻辑
+    ├── mc_protocol.hpp / .cpp # Minecraft 1.21.11 (774) 底层协议解包/打包/Zlib解压与过滤逻辑
     ├── network_init.hpp / .cpp # 统一网络初始化接口（自适应切换 Wi-Fi 与 OpenEth）
     ├── bot_control.hpp / .cpp # 运行时控制注册表（跨任务安全地注入聊天/指令/重连）
     ├── http_server.hpp / .cpp # LAN HTTP 控制接口（网页控制台 + REST）

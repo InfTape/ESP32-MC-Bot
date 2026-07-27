@@ -5,3 +5,5 @@ sdkconfig
 sdkconfig.old
 *.log
 *.bin
+__pycache__/
+*.py[cod]

@@ -10,8 +10,8 @@
 //   - tail_ok=false 表示组件未能完整跳过：本槽的 id/count 仍然有效，
 //     但同一个包内它之后的数据不可再解析（调用方应就此打住）
 //
-// 组件跳过表覆盖 96 种组件中的 80+（线格式取自 minecraft-data 1.21.8
-// 的 SlotComponent 定义）；未覆盖的复杂组件（如 trim/equippable）触发
+// 组件跳过表按 minecraft-data 1.21.11 的 104 项 SlotComponent 定义维护；
+// 未覆盖的复杂组件（如 trim/equippable）触发
 // tail_ok=false，由单槽更新包（尾位技巧，无需跳组件）逐步自愈。
 
 #include <cstddef>

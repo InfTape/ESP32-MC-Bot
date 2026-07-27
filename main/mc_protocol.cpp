@@ -172,7 +172,7 @@ Bytes CopyPayload(const Bytes& packet, const std::size_t offset, const std::size
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 数据包 ID 常量（协议 772 = Java 1.21.7 / 1.21.8）
+// 数据包 ID 常量（协议 774 = Java 1.21.11）
 // ════════════════════════════════════════════════════════════════════════════
 
 namespace PacketId {
@@ -206,33 +206,35 @@ namespace PlayClientbound {
     constexpr std::int32_t ChunkBatchStart   = 12;
     constexpr std::int32_t ContainerSetContent = 18;
     constexpr std::int32_t ContainerSetSlot  = 20;
-    constexpr std::int32_t Disconnect        = 28;
-    constexpr std::int32_t EntityPositionSync= 31;
-    constexpr std::int32_t KeepAlive         = 38;
-    constexpr std::int32_t LevelChunkWithLight = 39;
-    constexpr std::int32_t Login             = 43;
-    constexpr std::int32_t MoveEntityPos     = 46;
-    constexpr std::int32_t MoveEntityPosRot  = 47;
-    constexpr std::int32_t MoveEntityRot     = 49;
-    constexpr std::int32_t Ping              = 54;
-    constexpr std::int32_t PlayerPosition    = 65;
-    constexpr std::int32_t RemoveEntities    = 70;
-    constexpr std::int32_t RotateHead        = 76;
-    constexpr std::int32_t SetHeldSlot       = 98;
-    constexpr std::int32_t SetPlayerInventory= 101;
-    constexpr std::int32_t StartConfiguration= 111;
-    constexpr std::int32_t TeleportEntity    = 118;
+    constexpr std::int32_t Disconnect        = 32;
+    constexpr std::int32_t EntityPositionSync= 35;
+    constexpr std::int32_t KeepAlive         = 43;
+    constexpr std::int32_t LevelChunkWithLight = 44;
+    constexpr std::int32_t Login             = 48;
+    constexpr std::int32_t MoveEntityPos     = 51;
+    constexpr std::int32_t MoveEntityPosRot  = 52;
+    constexpr std::int32_t MoveEntityRot     = 54;
+    constexpr std::int32_t Ping              = 59;
+    constexpr std::int32_t PlayerPosition    = 70;
+    constexpr std::int32_t RemoveEntities    = 75;
+    constexpr std::int32_t RotateHead        = 81;
+    constexpr std::int32_t SetHeldSlot       = 103;
+    constexpr std::int32_t SetPlayerInventory= 106;
+    constexpr std::int32_t StartConfiguration= 116;
+    constexpr std::int32_t TeleportEntity    = 123;
 }
 namespace PlayServerbound {
     constexpr std::int32_t AcceptTeleportation= 0;
     constexpr std::int32_t ChatCommand        = 6;
     constexpr std::int32_t ChatPacket         = 8;
     constexpr std::int32_t ChunkBatchReceived = 10;
+    constexpr std::int32_t ClientTickEnd       = 12;
     constexpr std::int32_t ConfigurationAcknowledged = 15;
     constexpr std::int32_t Interact           = 25;
     constexpr std::int32_t KeepAlive          = 27;
     constexpr std::int32_t MovePlayerPos      = 29;
     constexpr std::int32_t MovePlayerPosRot   = 30;
+    constexpr std::int32_t PlayerInput         = 42;
     constexpr std::int32_t PlayerLoaded       = 43;
     constexpr std::int32_t Pong               = 44;
     constexpr std::int32_t SetCarriedItem     = 52;
@@ -616,6 +618,30 @@ void MinecraftConnection::SendChatMessage(const std::string& message)
 
 
 // ── 移动与交互 ───────────────────────────────────────────────────────────────
+
+void MinecraftConnection::SendMovementTick(const std::uint8_t input_flags,
+                                           const bool send_position,
+                                           const double dx, const double dy,
+                                           const double dz, const bool on_ground,
+                                           const float* yaw_deg)
+{
+    const MutexGuard guard(send_mutex_);
+    if (state_ != State::Play || !has_position_) return;
+
+    // 1.21.2+ 的 Player Input 是 7 位按键 bitset；原版仅在状态变化时发送。
+    if (input_flags != last_player_input_flags_) {
+        Bytes input{input_flags};
+        SendPacket(PacketId::PlayServerbound::PlayerInput, input);
+        last_player_input_flags_ = input_flags;
+    }
+
+    if (send_position)
+        StepMove(dx, dy, dz, on_ground, yaw_deg);
+
+    // 1.21.2+ 每个客户端 tick 必须以此空包收尾。Grim 的 TickTimer 也以它
+    // 区分连续的 movement tick。
+    SendPacket(PacketId::PlayServerbound::ClientTickEnd);
+}
 
 void MinecraftConnection::StepMove(const double dx, const double dy, const double dz,
                                    const bool on_ground, const float* yaw_deg)
@@ -1271,7 +1297,7 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
     if (pid == PacketId::PlayClientbound::PlayerPosition) {
         const std::int32_t tp_id = ReadVarInt(pkt, off);
 
-        // 772 格式：teleport_id 之后是 位置 3×double、速度 3×double、
+        // 774 格式：teleport_id 之后是 位置 3×double、速度 3×double、
         // yaw/pitch 2×float、相对标志 int32，共 60 字节。
         // 这是自身坐标的唯一权威来源（区块被丢弃，无世界模型），
         // 也承担走进墙里之后的服务器纠偏
@@ -1292,11 +1318,8 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
             has_position_ = true;
         }
 
-        Bytes resp;
-        AppendVarInt(resp, tp_id);
-        SendPacket(PacketId::PlayServerbound::AcceptTeleportation, resp);
-
-        // 仿原版客户端：确认传送后立刻回报落点，让服务器认可当前坐标
+        // 1.21.2+ 原版顺序：先以 PosRot 回报落点，再 Accept Teleportation。
+        // 旧顺序会让严格的传送队列/反作弊短暂看到未匹配的坐标。
         if (has_position_) {
             const MutexGuard guard(send_mutex_);
             Bytes confirm;
@@ -1305,11 +1328,21 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
             AppendDouble(confirm, z_);
             AppendFloat(confirm, yaw_);
             AppendFloat(confirm, pitch_);
-            confirm.push_back(0x00);
+            // 本项目只支持平地：初始传送落点即站在完整方块顶面。若这里报告
+            // airborne，随后空闲 tick 又没有位置包，Grim 会把首次步行按空中
+            // 加速度（0.0196）预测，而客户端实际发送地面首步（0.098）。
+            confirm.push_back(0x01);
             SendPacket(PacketId::PlayServerbound::MovePlayerPosRot, confirm);
+
+            Bytes resp;
+            AppendVarInt(resp, tp_id);
+            SendPacket(PacketId::PlayServerbound::AcceptTeleportation, resp);
             ESP_LOGI(TAG, "[play] teleport %" PRId32 " confirmed at (%.1f, %.1f, %.1f)",
                      tp_id, x_, y_, z_);
         } else {
+            Bytes resp;
+            AppendVarInt(resp, tp_id);
+            SendPacket(PacketId::PlayServerbound::AcceptTeleportation, resp);
             ESP_LOGI(TAG, "[play] teleport %" PRId32 " confirmed", tp_id);
         }
         return;

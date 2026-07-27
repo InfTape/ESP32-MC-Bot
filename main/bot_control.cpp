@@ -31,12 +31,22 @@ struct Action {
 QueueHandle_t            s_action_queue = nullptr;
 const char* volatile     s_action_name  = "idle";
 
-// 原版跳跃的逐 tick 高度表（v0=0.42，每 tick v=(v-0.08)*0.98），末 tick 落地
+// 原版跳跃的逐 tick 高度表（v0=0.42，每 tick v=(v-0.08)*0.98），末 tick 落地。
+// 仅适用于无遮挡、起点和落点同高的平地。
 const double kJumpArc[] = {0.4200, 0.7532, 1.0013, 1.1661, 1.2492, 1.2522,
                            1.1768, 1.0244, 0.7967, 0.4952, 0.1213, 0.0};
 
-// 原版步行速度 4.317 格/秒 → 每 tick(50ms) 0.21585 格
-constexpr double kWalkPerTick = 0.21585;
+// 1.21.11 默认属性、普通方块（摩擦 0.6）的平地步行模型。
+// 输入先乘 0.98；地面加速度 = 0.1 * 0.21600002 / 0.6^3；tick 末惯性
+// = 0.6 * 0.91。稳态位移约 0.21586 格/tick，但静止起步首 tick 仅约 0.098。
+// 下列值保留 Java/C++ float 逐步运算后的精确结果，而不是十进制公式的
+// double 结果；长距离时可避免与 Grim/Botcraft 的预测缓慢漂移。
+constexpr double kWalkAcceleration = 0.09800000488758087;
+constexpr double kGroundInertia    = 0.546000063419342;
+constexpr double kMovementCutoff   = 0.003;
+constexpr std::uint8_t kInputForward = 1U << 0;
+constexpr std::uint8_t kInputJump    = 1U << 4;
+const TickType_t kClientTickPeriod = pdMS_TO_TICKS(50);
 
 struct Lock {
     explicit Lock(SemaphoreHandle_t mutex) : mutex_(mutex) { xSemaphoreTake(mutex_, portMAX_DELAY); }
@@ -46,71 +56,160 @@ struct Lock {
     SemaphoreHandle_t mutex_;
 };
 
-/// 移动任务的单 tick：短暂持注册表锁完成一步。false = 连接没了/未就绪，中止动作
-bool StepUnderLock(const double dx, const double dy, const double dz,
+/// 发送一个完整客户端 tick。false = 连接没了/未就绪，中止当前动作。
+bool TickUnderLock(const std::uint8_t input_flags, const bool send_position,
+                   const double dx, const double dy, const double dz,
                    const bool on_ground, const float* yaw_deg)
 {
     Lock lock(s_mutex);
     if (s_conn == nullptr || !s_conn->ReadyForChat() || !s_conn->HasPosition())
         return false;
     try {
-        s_conn->StepMove(dx, dy, dz, on_ground, yaw_deg);
+        s_conn->SendMovementTick(input_flags, send_position, dx, dy, dz,
+                                 on_ground, yaw_deg);
         return true;
     } catch (...) {
         return false;
     }
 }
 
-void RunJump()
+double CoastDistance(double speed)
 {
-    constexpr std::size_t kTicks = sizeof(kJumpArc) / sizeof(kJumpArc[0]);
-    double prev = 0.0;
-    for (std::size_t i = 0; i < kTicks; ++i) {
-        if (!StepUnderLock(0.0, kJumpArc[i] - prev, 0.0, i + 1 == kTicks, nullptr)) {
-            ESP_LOGW(TAG, "jump aborted (connection lost)");
-            return;
-        }
-        prev = kJumpArc[i];
-        vTaskDelay(pdMS_TO_TICKS(50));
+    double distance = 0.0;
+    // 32 tick 远多于 0.546 惯性衰减到 0.003 所需的 tick 数。
+    for (int i = 0; i < 32; ++i) {
+        if (std::abs(speed) < kMovementCutoff) break;
+        distance += speed;
+        speed *= kGroundInertia;
     }
-    ESP_LOGI(TAG, "jump done");
+    return distance;
 }
 
-void RunWalk(const double dx, const double dz)
+bool ShouldPressForward(const double remaining, const double speed)
 {
-    const double dist = std::sqrt(dx * dx + dz * dz);
-    if (dist < 1e-6) return;
-
-    // 面朝行进方向：yaw 0=南(+Z) 90=西(-X) 180=北(-Z) -90=东(+X)
-    const float yaw = static_cast<float>(std::atan2(-dx, dz) * 180.0 / M_PI);
-    const double ux = dx / dist;
-    const double uz = dz / dist;
-
-    double remaining = dist;
-    bool   first     = true;
-    while (remaining > 1e-6) {
-        const double step = remaining < kWalkPerTick ? remaining : kWalkPerTick;
-        // 首 tick 带转向（PosRot），其余仅位置
-        if (!StepUnderLock(ux * step, 0.0, uz * step, true, first ? &yaw : nullptr)) {
-            ESP_LOGW(TAG, "walk aborted (connection lost), %.1f blocks left", remaining);
-            return;
-        }
-        first = false;
-        remaining -= step;
-        vTaskDelay(pdMS_TO_TICKS(50));
-    }
-    ESP_LOGI(TAG, "walk done: (%+.1f, %+.1f)", dx, dz);
+    const double stop_now = CoastDistance(speed);
+    const double accelerated_speed = speed + kWalkAcceleration;
+    const double press_once = accelerated_speed +
+                              CoastDistance(accelerated_speed * kGroundInertia);
+    return std::abs(remaining - press_once) < std::abs(remaining - stop_now);
 }
 
 void MovementTask(void* /*arg*/)
 {
-    Action action;
+    Action action{};
+    bool active = false;
+
+    double walk_ux = 0.0, walk_uz = 0.0;
+    double walk_speed = 0.0, walk_remaining = 0.0, walk_moved = 0.0;
+    float  walk_yaw = 0.0F;
+    bool   walk_first_tick = false;
+
+    std::size_t jump_tick = 0;
+    double jump_previous_height = 0.0;
+
+    TickType_t last_wake = xTaskGetTickCount();
     for (;;) {
-        xQueueReceive(s_action_queue, &action, portMAX_DELAY);
-        s_action_name = (action.type == ActionType::Jump) ? "jump" : "walk";
-        if (action.type == ActionType::Jump) RunJump();
-        else                                 RunWalk(action.dx, action.dz);
-        s_action_name = "idle";
+        if (!active && xQueueReceive(s_action_queue, &action, 0) == pdTRUE) {
+            active = true;
+            s_action_name = (action.type == ActionType::Jump) ? "jump" : "walk";
+
+            if (action.type == ActionType::Walk) {
+                const double distance = std::sqrt(action.dx * action.dx +
+                                                  action.dz * action.dz);
+                walk_ux = action.dx / distance;
+                walk_uz = action.dz / distance;
+                walk_yaw = static_cast<float>(
+                    std::atan2(-action.dx, action.dz) * 180.0 / M_PI);
+                walk_speed = 0.0;
+                walk_remaining = distance;
+                walk_moved = 0.0;
+                walk_first_tick = true;
+            } else {
+                jump_tick = 0;
+                jump_previous_height = 0.0;
+            }
+        }
+
+        bool tick_ok = true;
+        if (!active) {
+            // 1.21.2+ 即使无位移也必须每 tick 发送 Client Tick End。
+            // 未连接/未拿到初始坐标时 false 是正常状态，不打印日志。
+            (void)TickUnderLock(0, false, 0.0, 0.0, 0.0, true, nullptr);
+        } else if (action.type == ActionType::Walk) {
+            // 传送事务结束后的首个独立 movement tick 只同步朝向和落地状态。
+            // Grim 不会把 AcceptTeleportation 之前的确认位置包当作下一 tick 的
+            // 地面物理起点；若立即加速，首步会被按空中加速度 0.0196 预测。
+            if (walk_first_tick) {
+                tick_ok = TickUnderLock(0, true, 0.0, 0.0, 0.0,
+                                        true, &walk_yaw);
+                if (tick_ok)
+                    walk_first_tick = false;
+                else {
+                    ESP_LOGW(TAG, "%s aborted (connection lost)", s_action_name);
+                    active = false;
+                    s_action_name = "idle";
+                    walk_speed = 0.0;
+                }
+                vTaskDelayUntil(&last_wake, kClientTickPeriod);
+                continue;
+            }
+
+            if (std::abs(walk_speed) < kMovementCutoff)
+                walk_speed = 0.0;
+
+            // 不允许像旧实现那样把末 tick 任意截短。比较当前剩余距离与自然
+            // 滑行距离，选择继续按前进键或现在松键，最终位置取可达的离散点。
+            const bool forward = ShouldPressForward(walk_remaining, walk_speed);
+            if (forward)
+                walk_speed += kWalkAcceleration;
+
+            const double step = walk_speed;
+            tick_ok = TickUnderLock(forward ? kInputForward : 0, step != 0.0,
+                                    walk_ux * step, 0.0, walk_uz * step,
+                                    true, nullptr);
+            if (tick_ok) {
+                walk_remaining -= step;
+                walk_moved += step;
+                walk_speed *= kGroundInertia;
+
+                if (!forward && std::abs(walk_speed) < kMovementCutoff) {
+                    ESP_LOGI(TAG, "walk done: requested %.3f, reached %.3f blocks",
+                             std::sqrt(action.dx * action.dx + action.dz * action.dz),
+                             walk_moved);
+                    active = false;
+                    s_action_name = "idle";
+                    walk_speed = 0.0;
+                }
+            }
+        } else {
+            constexpr std::size_t kJumpTicks =
+                sizeof(kJumpArc) / sizeof(kJumpArc[0]);
+            const double height = kJumpArc[jump_tick];
+            const bool landed = jump_tick + 1 == kJumpTicks;
+            const std::uint8_t input = jump_tick == 0 ? kInputJump : 0;
+
+            tick_ok = TickUnderLock(input, true, 0.0,
+                                    height - jump_previous_height, 0.0,
+                                    landed, nullptr);
+            if (tick_ok) {
+                jump_previous_height = height;
+                ++jump_tick;
+                if (jump_tick == kJumpTicks) {
+                    ESP_LOGI(TAG, "jump done");
+                    active = false;
+                    s_action_name = "idle";
+                }
+            }
+        }
+
+        if (active && !tick_ok) {
+            ESP_LOGW(TAG, "%s aborted (connection lost)", s_action_name);
+            active = false;
+            s_action_name = "idle";
+            walk_speed = 0.0;
+        }
+
+        vTaskDelayUntil(&last_wake, kClientTickPeriod);
     }
 }
 

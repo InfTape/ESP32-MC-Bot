@@ -68,8 +68,9 @@ bool       RequestReconnect();                // 掐断当前连接触发自动�
 Status     GetStatus();
 
 // ── 移动与交互 ───────────────────────────────────────────────────────────────
-// Jump/Walk 入队后由独立移动任务按 50ms/tick 异步执行（原版跳跃曲线与步速），
-// 立即返回；执行期间再入队返回 Busy。Use* 为即时动作，直接发包。
+// Jump/Walk 入队后由独立客户端 tick 任务按 50ms/tick 异步执行。该任务持续发送
+// 1.21.11 Client Tick End；步行采用普通方块上的原版加速/惯性模型，末步不做非法截断。
+// 仅保证无遮挡、无高差、默认移动属性的平地。执行期间最多再排队 1 个动作。
 
 SendResult Jump();
 SendResult Walk(double dx, double dz);        // 相对位移（+X 东 / +Z 南），总距离 ≤ kMaxWalkDistance

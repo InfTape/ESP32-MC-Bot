@@ -43,7 +43,7 @@
 #include "bot_control.hpp"
 #include "log_buffer.hpp"
 
-// 物品注册表 ID → 名称、方块状态 ID → 方块名（生成文件，协议 772）
+// 物品注册表 ID → 名称、方块状态 ID → 方块名（生成文件，协议 774）
 #include "item_names.inc"
 #include "block_states.inc"
 
@@ -529,6 +529,9 @@ void http_server_start()
     config.server_port     = CONFIG_MC_HTTP_PORT;
     config.stack_size      = 8192;   // handler 内有 640B JSON + 257B body 缓冲
     config.lru_purge_enable = true;
+    // HTTPD reserves another three sockets internally. Keep one descriptor for
+    // the Minecraft connection and one spare within LWIP's default 10 sockets.
+    config.max_open_sockets = 5;
     config.max_uri_handlers = 16;
 
     httpd_handle_t server = nullptr;
