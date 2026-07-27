@@ -101,10 +101,10 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 <div id="ckcol" style="font:12px/1.6 ui-monospace,Menlo,Consolas,monospace;color:var(--muted);max-height:120px;overflow-y:auto"></div>
 </div>
 <div class="card">
-<p class="cardtitle">三维视图（bot 所在区块 · 等距体素渲染，零依赖）</p>
-<canvas id="v3" width="640" height="520" style="display:block;width:100%;margin-top:6px;border:1px solid var(--line);border-radius:8px;background:var(--bg)"></canvas>
+<p class="cardtitle">三维视图（bot 所在区块 · 拖动旋转俯仰 · 滚轮/双指缩放）</p>
+<canvas id="v3" width="640" height="520" style="display:block;width:100%;margin-top:6px;border:1px solid var(--line);border-radius:8px;background:var(--bg);touch-action:none;cursor:grab"></canvas>
 <div class="row">
-<button onclick="v3rot(1)">旋转 ⟳</button>
+<button onclick="v3rot(1)">转 90°</button>
 <button onclick="v3shift(-8)">Y−8</button>
 <button onclick="v3shift(8)">Y+8</button>
 <button onclick="v3zoom(1.25)">放大</button>
@@ -332,8 +332,9 @@ async function pollChunk(){
 }
 pollChunk();setInterval(pollChunk,5000);
 
-// ── 三维视图：等距体素渲染（数据源 /blocks 二进制流,渲染全在浏览器）──
-let v3={rot:0,zoom:1,y0:null,count:24,slab:null,meta:null,bot:null};
+// ── 三维视图：自由视角体素渲染（数据源 /blocks 二进制流,渲染全在浏览器）──
+// 正交投影:世界绕竖轴转 yaw(水平拖动),俯仰角 elev(竖直拖动);canvas 2D 手绘顶面+两个朝向相机的侧面
+let v3={yaw:Math.PI/4,elev:Math.PI/6,zoom:1,y0:null,count:24,slab:null,meta:null,bot:null};
 function blockNameOf(state){
   if(typeof BLOCK_MAP==='undefined')return state===0?'air':'b'+state;
   let lo=0,hi=BLOCK_MAP.length-1;
@@ -390,37 +391,55 @@ function v3render(){
   const ctx=cv.getContext&&cv.getContext('2d');
   if(!ctx)return;
   ctx.clearRect(0,0,cv.width,cv.height);
-  const R=v3.rot&3;
-  const tr=(x,z)=>{switch(R){case 0:return[x,z];case 1:return[z,15-x];case 2:return[15-x,15-z];default:return[15-z,x];}};
-  const w=10*v3.zoom,h=5*v3.zoom,v=8*v3.zoom;
-  const cx=cv.width/2, top=24+v3.meta.count*v;
+  // 投影:u/d 为绕竖轴转 yaw 后的水平坐标(u 沿屏幕横向,d 为朝向相机的进深),
+  // sx=u·S,sy=d·D−y·V,其中 D=S·sin(elev)、V=S·cos(elev) → 正交等角,方块比例随俯仰角自洽
+  const sa=Math.sin(v3.yaw),ca=Math.cos(v3.yaw);
+  const S=14*v3.zoom,D=S*Math.sin(v3.elev),V=S*Math.cos(v3.elev);
+  const cx=cv.width/2,cy=cv.height/2+v3.meta.count*V/2;
+  const ux=ca*S,uz=-sa*S,dx=sa*D,dz=ca*D; // +x / +z 一格对应的屏幕位移
   const face=(pts,col,dark)=>{
     ctx.beginPath();ctx.moveTo(pts[0][0],pts[0][1]);
     for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i][0],pts[i][1]);
     ctx.closePath();ctx.fillStyle=col;ctx.fill();
     if(dark){ctx.fillStyle='rgba(0,0,0,'+dark+')';ctx.fill();}
   };
-  const items=list.map(b=>{const[rx,rz]=tr(b[0],b[2]);return{rx,rz,y:b[1],n:b[3]};});
-  items.sort((a,b)=>(a.y-b.y)||((a.rx+a.rz)-(b.rx+b.rz)));  // 逐层自下而上,层内由远及近
+  // 每帧只有一个 x 侧面和一个 z 侧面朝向相机;亮度随法线的屏幕朝向连续变化(左亮右暗,转动无跳变)
+  const xp=sa>0,zp=ca>0;
+  const darkX=0.37+0.13*(xp?ca:-ca),darkZ=0.37+0.13*(zp?-sa:sa);
+  const kY=Math.tan(v3.elev); // 画家排序键:进深 + y·tan(elev),由远及近
+  const items=list.map(b=>{
+    const X=b[0]-8,Z=b[2]-8;
+    return{sx:cx+(X*ca-Z*sa)*S,sy:cy+(X*sa+Z*ca)*D-b[1]*V,k:X*sa+Z*ca+b[1]*kY,n:b[3]};
+  });
+  items.sort((a,b)=>a.k-b.k);
   for(const it of items){
-    const sx=cx+(it.rx-it.rz)*w;
-    const sy=top+(it.rx+it.rz)*h-it.y*v;
+    const x0=it.sx,y0=it.sy;  // 底面四角:0=(0,0) 1=+x 2=+z 3=+x+z;顶面同角上移 V
+    const x1=x0+ux,y1=y0+dx,x2=x0+uz,y2=y0+dz,x3=x0+ux+uz,y3=y0+dx+dz;
     const col=colorOf(it.n);
-    face([[sx,sy],[sx+w,sy+h],[sx,sy+2*h],[sx-w,sy+h]],col,0);            // 顶
-    face([[sx-w,sy+h],[sx,sy+2*h],[sx,sy+2*h+v],[sx-w,sy+h+v]],col,0.28); // 左
-    face([[sx+w,sy+h],[sx,sy+2*h],[sx,sy+2*h+v],[sx+w,sy+h+v]],col,0.45); // 右
+    if(xp)face([[x1,y1-V],[x3,y3-V],[x3,y3],[x1,y1]],col,darkX);
+    else  face([[x0,y0-V],[x2,y2-V],[x2,y2],[x0,y0]],col,darkX);
+    if(zp)face([[x2,y2-V],[x3,y3-V],[x3,y3],[x2,y2]],col,darkZ);
+    else  face([[x0,y0-V],[x1,y1-V],[x1,y1],[x0,y0]],col,darkZ);
+    face([[x0,y0-V],[x1,y1-V],[x3,y3-V],[x2,y2-V]],col,0); // 顶面最后画,盖住侧面公共边
   }
-  // bot 标记:红色线框列
+  // 罗盘:底层四边中点外侧标注方位(与步行命令的 north/east… 一致)
+  ctx.font='bold 13px system-ui';ctx.textAlign='center';ctx.textBaseline='middle';
+  for(const[t,X,Z]of[['北',0,-10.5],['东',10.5,0],['南',0,10.5],['西',-10.5,0]]){
+    ctx.fillStyle=t==='北'?'#e53935':'rgba(128,128,128,.85)';
+    ctx.fillText(t,cx+(X*ca-Z*sa)*S,cy+(X*sa+Z*ca)*D);
+  }
+  // bot 标记:所在格顶面红框 + 向上竖线
   if(v3.bot){
     const bx=((Math.floor(v3.bot[0])%16)+16)%16, bz=((Math.floor(v3.bot[2])%16)+16)%16;
     const by=Math.floor(v3.bot[1])-v3.meta.y0;
     if(by>=-1&&by<=v3.meta.count){
-      const[rx,rz]=tr(bx,bz);
-      const sx=cx+(rx-rz)*w, sy=top+(rx+rz)*h-Math.max(0,Math.min(v3.meta.count-1,by))*v;
+      const X=bx-8,Z=bz-8,yy=Math.max(0,Math.min(v3.meta.count-1,by));
+      const x0=cx+(X*ca-Z*sa)*S,y0=cy+(X*sa+Z*ca)*D-yy*V-V;
       ctx.strokeStyle='#e53935';ctx.lineWidth=2;
-      ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo(sx+w,sy+h);ctx.lineTo(sx,sy+2*h);
-      ctx.lineTo(sx-w,sy+h);ctx.closePath();ctx.stroke();
-      ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo(sx,sy-2*v);ctx.stroke();
+      ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(x0+ux,y0+dx);
+      ctx.lineTo(x0+ux+uz,y0+dx+dz);ctx.lineTo(x0+uz,y0+dz);ctx.closePath();ctx.stroke();
+      const mx=x0+(ux+uz)/2,my=y0+(dx+dz)/2;
+      ctx.beginPath();ctx.moveTo(mx,my);ctx.lineTo(mx,my-2*V);ctx.stroke();
     }
   }
 }
@@ -439,9 +458,42 @@ async function v3load(){
     v3render();
   }catch(e){$('v3info').textContent='加载失败：'+e.message;}
 }
-function v3rot(d){v3.rot=(v3.rot+d)&3;v3render();}
+function v3rot(d){const q=Math.PI/2;v3.yaw=(Math.round(v3.yaw/q)+d)*q;v3draw();} // 吸附到最近的 90°再转,顺带当"摆正"用
 function v3shift(d){if(v3.y0!==null){v3.y0+=d;v3load();}}
-function v3zoom(f){v3.zoom=Math.min(3,Math.max(0.4,v3.zoom*f));v3render();}
+function v3zoom(f){v3.zoom=Math.min(3,Math.max(0.4,v3.zoom*f));v3draw();}
+let v3raf=0;
+function v3draw(){ // 拖动期间把重画合并到动画帧,pointermove 不逐个整帧重绘
+  if(v3raf)return;
+  if(!window.requestAnimationFrame){v3render();return;}
+  v3raf=requestAnimationFrame(()=>{v3raf=0;v3render();});
+}
+const v3cv=$('v3'),v3pts=new Map(); // pointerId → 上次坐标;两指时按指间距变化捏合缩放
+v3cv.addEventListener('pointerdown',e=>{
+  if(e.pointerType==='mouse'&&e.button!==0)return;
+  v3pts.set(e.pointerId,[e.clientX,e.clientY]);
+  try{v3cv.setPointerCapture(e.pointerId);}catch(_){}
+  v3cv.style.cursor='grabbing';e.preventDefault();
+});
+v3cv.addEventListener('pointermove',e=>{
+  const p=v3pts.get(e.pointerId);
+  if(!p)return;
+  if(v3pts.size>1){
+    let other=null;
+    for(const[id,q]of v3pts)if(id!==e.pointerId)other=q;
+    const d0=Math.hypot(p[0]-other[0],p[1]-other[1]);
+    const d1=Math.hypot(e.clientX-other[0],e.clientY-other[1]);
+    if(d0>4)v3.zoom=Math.min(3,Math.max(0.4,v3.zoom*d1/d0));
+  }else{ // 单指/鼠标:水平拖=转 yaw,竖直拖=俯仰(下拉看顶,上拉看侧)
+    v3.yaw+=(e.clientX-p[0])*0.01;
+    v3.elev=Math.min(1.35,Math.max(0.15,v3.elev+(e.clientY-p[1])*0.006));
+  }
+  v3pts.set(e.pointerId,[e.clientX,e.clientY]);
+  v3draw();
+});
+const v3end=e=>{v3pts.delete(e.pointerId);if(!v3pts.size)v3cv.style.cursor='grab';};
+v3cv.addEventListener('pointerup',v3end);
+v3cv.addEventListener('pointercancel',v3end);
+v3cv.addEventListener('wheel',e=>{e.preventDefault();v3zoom(e.deltaY<0?1.12:0.89);},{passive:false});
 v3load();setInterval(v3load,10000);
 
 // ── 设备日志面板：增量拉取 /log（游标经 X-Log-Next 响应头传递）──
