@@ -1,0 +1,111 @@
+"""Static regression checks for the protocol-774 takeover proxy."""
+
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PROXY = (ROOT / "main" / "takeover_proxy.cpp").read_text(encoding="utf-8")
+PROTOCOL = (ROOT / "main" / "mc_protocol.cpp").read_text(encoding="utf-8")
+ACCOUNTS = (ROOT / "main" / "account_manager.cpp").read_text(encoding="utf-8")
+HTTP = (ROOT / "main" / "http_server.cpp").read_text(encoding="utf-8")
+PAGE = (ROOT / "main" / "index.html").read_text(encoding="utf-8")
+KCONFIG = (ROOT / "main" / "Kconfig.projbuild").read_text(encoding="utf-8")
+SDK_DEFAULTS = (ROOT / "sdkconfig.defaults").read_text(encoding="utf-8")
+
+
+class TakeoverProxyTest(unittest.TestCase):
+    def test_proxy_is_protocol_774_and_single_client(self) -> None:
+        self.assertIn("protocol != mc::kProtocolVersion", PROXY)
+        self.assertIn('"protocol\\":774', PROXY)
+        server = PROXY[PROXY.index("void ServerTask") : PROXY.index("} // namespace")]
+        self.assertLess(server.index("BeginSession(client, address)"),
+                        server.index("HandleConnection(client, address)"))
+
+    def test_every_downstream_phase_is_tracked_and_bounded(self) -> None:
+        for stage in (
+            "Handshake", "Status", "LoginStart", "LoginAcknowledged",
+            "Configuration", "Replay", "Play", "Closing",
+        ):
+            self.assertIn(f"SessionStage::{stage}", PROXY)
+        self.assertIn("SO_RCVTIMEO", PROXY)
+        self.assertIn("kHandshakeTimeoutMs = 1000", PROXY)
+        self.assertIn("kStatusPingTimeoutMs", PROXY)
+        self.assertIn("kLoginTimeoutMs", PROXY)
+        self.assertIn("kConfigurationTimeoutMs", PROXY)
+        self.assertIn("kPlayTimeoutMs", PROXY)
+
+    def test_only_first_account_is_takeover_upstream(self) -> None:
+        self.assertIn("if (account != 0 || connection == nullptr) return;", PROXY)
+        self.assertIn("takeover_proxy::UpstreamRegistration", ACCOUNTS)
+
+    def test_replay_cache_is_bounded(self) -> None:
+        self.assertIn("CONFIG_MC_TAKEOVER_CACHE_BYTES", PROXY)
+        self.assertIn("CONFIG_MC_TAKEOVER_MAX_CHUNKS", PROXY)
+        self.assertIn("EvictLeastUsefulChunkLocked", PROXY)
+        self.assertIn("ChunkDistanceLocked", PROXY)
+        self.assertIn("kBootstrapLimit", PROXY)
+        self.assertIn("range 524288 5242880", KCONFIG)
+        self.assertIn("range 1 49", KCONFIG)
+
+    def test_chunk_replay_uses_latest_center_before_chunk_batch(self) -> None:
+        self.assertIn("kPlayClientboundUnloadChunk = 37", PROXY)
+        self.assertIn("kPlayClientboundSetChunkCacheCenter = 92", PROXY)
+        self.assertIn("kPlayClientboundSetChunkCacheRadius = 93", PROXY)
+        self.assertIn("RemoveChunkLocked", PROXY)
+        replay = PROXY[
+            PROXY.index("bool ReplayPlay") :
+            PROXY.index("bool FilterAutomaticServerbound")
+        ]
+        self.assertLess(replay.index("position = s_latest_position"),
+                        replay.index("kPlayClientboundChunkBatchStart"))
+        self.assertLess(replay.index("latest_packet_ids.size()"),
+                        replay.index("kPlayClientboundChunkBatchStart"))
+
+    def test_backend_switch_discards_stale_replay_state(self) -> None:
+        self.assertIn("kPlayClientboundStartConfiguration = 116", PROXY)
+        start_config = PROXY[
+            PROXY.index("if (packet_id == kPlayClientboundStartConfiguration)") :
+            PROXY.index("if (packet_id == kPlayClientboundLogin)")
+        ]
+        self.assertIn("shutdown(s_client_fd, SHUT_RDWR)", start_config)
+        self.assertIn("ClearAllCachesLocked()", start_config)
+
+    def test_bot_and_client_do_not_duplicate_automatic_packets(self) -> None:
+        self.assertIn("FilterAutomaticServerbound", PROXY)
+        for packet in (
+            "kPlayServerboundAcceptTeleport",
+            "kPlayServerboundChunkBatchAck",
+            "kPlayServerboundKeepAlive",
+            "kPlayServerboundPlayerLoaded",
+            "kPlayServerboundPong",
+        ):
+            self.assertIn(packet, PROXY)
+        self.assertIn("!takeover_proxy::Controls(this)", PROTOCOL)
+
+    def test_disconnect_restores_bot_control(self) -> None:
+        release = PROXY[
+            PROXY.index("void ReleaseClient") : PROXY.index("bool HandleLogin")
+        ]
+        self.assertIn("s_controlled_connection = nullptr", release)
+        self.assertIn("kPlayServerboundPlayerInput", release)
+        self.assertIn("kPlayServerboundTickEnd", release)
+
+    def test_web_status_and_disconnect_controls_are_exposed(self) -> None:
+        self.assertIn('{ .uri = "/takeover"', HTTP)
+        self.assertIn('{ .uri = "/takeover/disconnect"', HTTP)
+        for field in (
+            "session_connected", "stage", "peer",
+            "last_error_stage", "last_error", "has_view_center",
+            "view_center", "view_distance",
+        ):
+            self.assertIn(f'\\"{field}\\"', HTTP)
+        self.assertIn('id="takeStage"', PAGE)
+        self.assertIn('id="takeError"', PAGE)
+        self.assertIn("pollTakeover()", PAGE)
+        self.assertIn("takeoverDisconnect()", PAGE)
+        self.assertIn("CONFIG_LWIP_MAX_SOCKETS=16", SDK_DEFAULTS)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -61,6 +61,21 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 <p id="accountMsg" class="invlabel"></p>
 </div>
 <div class="card">
+<p class="cardtitle">真人接管代理（协议 774 · 账号 1）</p>
+<dl>
+<dt>连接地址</dt><dd id="takeAddr">–</dd>
+<dt>代理状态</dt><dd id="takeState">读取中…</dd>
+<dt>协议阶段</dt><dd id="takeStage">–</dd>
+<dt>接管玩家</dt><dd id="takeUser">–</dd>
+<dt>最近失败</dt><dd id="takeError">–</dd>
+<dt>世界缓存</dt><dd id="takeCache">–</dd>
+</dl>
+<div class="row">
+<button class="warn" onclick="takeoverDisconnect()">断开当前代理连接</button>
+</div>
+<p id="takeMsg" class="invlabel">使用 Minecraft 1.21.11 离线用户名连接此地址；仅允许一名玩家。</p>
+</div>
+<div class="card">
 <h1>ESP32-MC-Bot 控制台<small id="who"></small></h1>
 <dl style="margin-top:10px">
 <dt>连接状态</dt><dd id="st">连接设备中…</dd>
@@ -193,6 +208,38 @@ async function accountSave(){
 }
 async function accountConnect(){const s=await post('account/connect');accountNote(s.ok?'已请求登录':s.error,!s.ok);setTimeout(()=>loadAccounts(false),500);}
 async function accountDisconnect(){const s=await post('account/disconnect');accountNote(s.ok?'已退出并停止自动重连':s.error,!s.ok);setTimeout(()=>loadAccounts(false),500);}
+const TAKE_STAGE={idle:'空闲',handshake:'握手',status:'服务器状态查询',
+  login_start:'等待登录开始',login_ack:'等待登录确认',
+  configuration:'配置同步',replay:'世界数据重放',play:'游戏中',closing:'正在关闭'};
+async function pollTakeover(){
+  try{
+    const r=await fetch('/takeover',{headers:headers()});
+    const s=await r.json();
+    if(!s.ok)return;
+    $('takeAddr').textContent=location.hostname+':'+s.port;
+    $('takeState').textContent=!s.enabled?'未启用':!s.listening?'监听未启动':
+      s.control_active?'真人控制中':s.session_connected?'客户端连接处理中':
+      s.upstream_ready?'可接管':'等待账号 1 世界缓存';
+    $('takeState').style.color=s.control_active?'var(--accent)':(!s.listening?'var(--danger)':'inherit');
+    $('takeStage').textContent=(TAKE_STAGE[s.stage]||s.stage||'–')+(s.peer?' · '+s.peer:'');
+    $('takeUser').textContent=s.username||'–';
+    $('takeError').textContent=s.last_error?
+      '['+(TAKE_STAGE[s.last_error_stage]||s.last_error_stage)+'] '+s.last_error:'–';
+    $('takeError').style.color=s.last_error?'var(--danger)':'inherit';
+    $('takeCache').textContent=(s.cache_bytes/1024).toFixed(0)+' KiB · 配置 '+s.config_frames+
+      ' · 启动 '+s.bootstrap_frames+' · 区块 '+s.chunks+
+      (s.has_view_center?' · 中心 '+s.view_center.join(',')+' · 视距 '+s.view_distance:'');
+  }catch(e){$('takeState').textContent='设备无响应';$('takeState').style.color='var(--danger)';}
+}
+async function takeoverDisconnect(){
+  try{
+    const r=await fetch('/takeover/disconnect',{method:'POST',headers:headers()});
+    const s=await r.json();
+    $('takeMsg').textContent=s.ok?'接管玩家已断开，机器人恢复控制':(s.error||('HTTP '+r.status));
+    $('takeMsg').style.color=s.ok?'var(--muted)':'var(--danger)';
+    setTimeout(pollTakeover,300);
+  }catch(e){$('takeMsg').textContent='请求失败：'+e.message;$('takeMsg').style.color='var(--danger)';}
+}
 function note(t,bad){const m=$('msg');m.textContent=t;m.style.color=bad?'var(--danger)':'var(--muted)';}
 function fmtUp(s){const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+' 天 ':'')+h+' 时 '+m+' 分';}
 function fmtKiB(k){return k>=1048576?(k/1048576).toFixed(2)+' GiB':k>=1024?(k/1024).toFixed(1)+' MiB':k+' KiB';}
@@ -600,6 +647,7 @@ async function reconnect(){
 }
 $('text').addEventListener('keydown',e=>{if(e.key==='Enter')act('say');});
 loadAccounts(true);setInterval(()=>loadAccounts(false),3000);
+pollTakeover();setInterval(pollTakeover,3000);
 poll();setInterval(poll,3000);
 </script>
 </body>

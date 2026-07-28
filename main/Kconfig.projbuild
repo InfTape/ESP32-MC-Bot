@@ -97,4 +97,36 @@ menu "Minecraft AFK 配置"
 
     endif # MC_HTTP_ENABLE
 
+    config MC_TAKEOVER_ENABLE
+        bool "启用局域网真人接管代理"
+        default y
+        help
+            在 TCP 25566（可修改）监听一个离线模式 Minecraft 客户端。
+            客户端接入后重放账号 1 的必要世界状态，并临时接管该账号的
+            上游连接；客户端退出后 bot 自动恢复控制。
+
+    if MC_TAKEOVER_ENABLE
+
+        config MC_TAKEOVER_PORT
+            int "真人接管代理端口"
+            default 25566
+            range 1 65535
+
+        config MC_TAKEOVER_CACHE_BYTES
+            int "接管重放缓存上限（字节）"
+            default 3145728
+            range 524288 5242880
+            help
+                配置、启动状态与压缩区块帧统一使用的 PSRAM 缓存硬上限。
+                N16R8 板建议 3145728（3 MB）。
+
+        config MC_TAKEOVER_MAX_CHUNKS
+            int "最多缓存区块数"
+            default 25
+            range 1 49
+            help
+                当前 bot 视距为 2，最多约 25 个区块。超出时淘汰最早缓存。
+
+    endif # MC_TAKEOVER_ENABLE
+
 endmenu

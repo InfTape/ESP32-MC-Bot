@@ -32,6 +32,7 @@
 
 #include "mc_protocol.hpp"
 #include "slot_reader.hpp"
+#include "takeover_proxy.hpp"
 
 static const char* TAG = "mc_proto";
 
@@ -406,9 +407,9 @@ MinecraftConnection::~MinecraftConnection()
 const char* MinecraftConnection::StateName() const
 {
     switch (state_) {
-    case State::Login:         return "login";
-    case State::Configuration: return "configuration";
-    case State::Play:          return "play";
+    case ProtocolPhase::Login:         return "login";
+    case ProtocolPhase::Configuration: return "configuration";
+    case ProtocolPhase::Play:          return "play";
     }
     return "unknown";
 }
@@ -450,9 +451,9 @@ void MinecraftConnection::Run(const volatile bool& running)
         const std::int32_t pid = ReadVarInt(packet, offset);
 
         switch (state_) {
-        case State::Login:         HandleLogin(pid, packet, offset);         break;
-        case State::Configuration: HandleConfiguration(pid, packet, offset); break;
-        case State::Play:          HandlePlay(pid, packet, offset);           break;
+        case ProtocolPhase::Login:         HandleLogin(pid, packet, offset);         break;
+        case ProtocolPhase::Configuration: HandleConfiguration(pid, packet, offset); break;
+        case ProtocolPhase::Play:          HandlePlay(pid, packet, offset);           break;
         }
     }
 }
@@ -494,6 +495,8 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
     Bytes frame;
     socket_.ReceiveExact(frame, static_cast<std::size_t>(frame_len), running);
     received_wire_bytes_ += static_cast<std::uint64_t>(frame_len);
+    takeover_proxy::OnUpstreamFrame(this, state_, frame,
+                                    compression_threshold_);
 
     // 未启用压缩
     if (compression_threshold_ < 0) return frame;
@@ -613,6 +616,43 @@ void MinecraftConnection::SendChatCommand(const std::string& command)
     }
 }
 
+bool MinecraftConnection::ReadyForChat() const
+{
+    return state_ == ProtocolPhase::Play &&
+           !takeover_proxy::Controls(this);
+}
+
+void MinecraftConnection::ForwardTakeoverPacket(
+    const std::int32_t packet_id, const Bytes& payload)
+{
+    const MutexGuard guard(send_mutex_);
+
+    if ((packet_id == PacketId::PlayServerbound::MovePlayerPos ||
+         packet_id == PacketId::PlayServerbound::MovePlayerPosRot) &&
+        payload.size() >= 24) {
+        x_ = ReadDouble(payload, 0);
+        y_ = ReadDouble(payload, 8);
+        z_ = ReadDouble(payload, 16);
+        has_position_ = true;
+        if (packet_id == PacketId::PlayServerbound::MovePlayerPosRot &&
+            payload.size() >= 32) {
+            yaw_ = ReadFloat(payload, 24);
+            pitch_ = ReadFloat(payload, 28);
+        }
+    } else if (packet_id == 0x1f && payload.size() >= 8) {
+        // Move Player Rotation
+        yaw_ = ReadFloat(payload, 0);
+        pitch_ = ReadFloat(payload, 4);
+    } else if (packet_id == PacketId::PlayServerbound::PlayerInput) {
+        std::size_t off = 0;
+        const std::int32_t flags = ReadVarInt(payload, off);
+        last_player_input_flags_ =
+            static_cast<std::uint8_t>(flags & 0x7f);
+    }
+
+    SendPacket(packet_id, payload);
+}
+
 void MinecraftConnection::SendChatMessage(const std::string& message)
 {
     Bytes payload;
@@ -639,7 +679,7 @@ void MinecraftConnection::SendMovementTick(const std::uint8_t input_flags,
                                            const float* yaw_deg)
 {
     const MutexGuard guard(send_mutex_);
-    if (state_ != State::Play || !has_position_) return;
+    if (state_ != ProtocolPhase::Play || !has_position_) return;
 
     // 1.21.2+ 的 Player Input 是 7 位按键 bitset；原版仅在状态变化时发送。
     if (input_flags != last_player_input_flags_) {
@@ -1245,7 +1285,7 @@ void MinecraftConnection::HandleLogin(const std::int32_t pid, const Bytes& pkt,
     }
     if (pid == PacketId::LoginClientbound::LoginFinished) {
         SendPacket(PacketId::LoginServerbound::Acknowledged);
-        state_ = State::Configuration;
+        state_ = ProtocolPhase::Configuration;
         SendConfigurationIdentity();
         ESP_LOGI(TAG, "[login] accepted; entered Configuration state");
         return;
@@ -1276,7 +1316,7 @@ void MinecraftConnection::HandleConfiguration(const std::int32_t pid, const Byte
     }
     if (pid == PacketId::ConfigurationClientbound::Finish) {
         SendPacket(PacketId::ConfigurationServerbound::Finish);
-        state_ = State::Play;
+        state_ = ProtocolPhase::Play;
         ESP_LOGI(TAG, "[config] finished; entered Play state");
         return;
     }
@@ -1387,7 +1427,7 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
 
     if (pid == PacketId::PlayClientbound::StartConfiguration) {
         SendPacket(PacketId::PlayServerbound::ConfigurationAcknowledged);
-        state_ = State::Configuration;
+        state_ = ProtocolPhase::Configuration;
         ESP_LOGI(TAG, "[play] Start Configuration received; returned to Configuration state");
         return;
     }

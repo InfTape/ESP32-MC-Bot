@@ -24,6 +24,12 @@ using Bytes = std::vector<std::uint8_t>;
 // 协议版本（Minecraft Java 1.21.11）
 inline constexpr std::int32_t kProtocolVersion = 774;
 
+enum class ProtocolPhase : std::uint8_t {
+    Login,
+    Configuration,
+    Play,
+};
+
 // ── 编码工具函数 ──────────────────────────────────────────────────────────────
 
 void AppendVarInt(Bytes& output, std::int32_t value);
@@ -179,7 +185,11 @@ public:
     void RequestDisconnect() { socket_.Shutdown(); }
 
     /// 仅在 Play 状态下允许注入聊天/指令（其他状态发出会被服务器判为协议错误）
-    bool ReadyForChat() const { return state_ == State::Play; }
+    bool ReadyForChat() const;
+
+    /// 将真人客户端的服务端方向数据包写入现有上游会话。
+    /// 接管代理会过滤 KeepAlive/传送确认等由固件自行处理的包。
+    void ForwardTakeoverPacket(std::int32_t packet_id, const Bytes& payload);
 
     /// 首个 Synchronize Player Position 解析成功后为 true（移动的前提）
     bool HasPosition() const { return has_position_; }
@@ -193,8 +203,6 @@ public:
     std::uint64_t PingCount()         const { return ping_count_; }
 
 private:
-    enum class State { Login, Configuration, Play };
-
     std::int32_t ReceiveSocketVarInt(const volatile bool& running);
     Bytes         ReceivePacket(const volatile bool& running);
     void          SendPacket(std::int32_t packet_id, const Bytes& payload = {});
@@ -215,7 +223,7 @@ private:
 
     TcpSocket     socket_;
     // volatile：Run() 所在任务写、控制任务读（ReadyForChat / HasPosition 门禁）
-    volatile State state_                = State::Login;
+    volatile ProtocolPhase state_        = ProtocolPhase::Login;
     volatile bool has_position_          = false;
     std::int32_t  compression_threshold_ = -1;
     std::string   auth_password_;

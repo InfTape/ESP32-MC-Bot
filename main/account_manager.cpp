@@ -14,6 +14,7 @@
 #include "mc_protocol.hpp"
 #include "nvs.h"
 #include "sdkconfig.h"
+#include "takeover_proxy.hpp"
 
 static const char* TAG = "accounts";
 
@@ -118,6 +119,8 @@ void AccountTask(void* arg)
             conn.Connect(CONFIG_MC_HOST,
                          static_cast<std::uint16_t>(CONFIG_MC_PORT),
                          username, password);
+            takeover_proxy::UpstreamRegistration takeover_registration(
+                account, &conn);
             bot_control::ConnRegistration registration(account, &conn);
             conn.Run(s_slots[account].desired_online);
         } catch (const std::exception& e) {

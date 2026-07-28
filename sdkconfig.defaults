@@ -33,6 +33,7 @@ CONFIG_LWIP_TCP_WND_DEFAULT=5744
 
 # HTTP control page: modern browser request headers commonly exceed 512 bytes.
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
+CONFIG_LWIP_MAX_SOCKETS=16
 
 # ── Minecraft AFK 项目配置 ─────────────────────────────────────────────────────
 # 有 8 MB PSRAM 时帧缓冲上限设为 1 MB

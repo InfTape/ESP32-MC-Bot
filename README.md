@@ -110,6 +110,33 @@ python -m unittest discover -s tests -v
 
 ---
 
+## 真人接管代理（实验性）
+
+固件可在局域网内把**账号 1（槽位 0）已经登录的上游连接**临时交给一个 Minecraft
+1.21.11 客户端控制。客户端连接：
+
+```text
+<设备 IP>:25566
+```
+
+代理使用协议 774 和离线用户名登录，不会再创建一条到目标服务器的连接。它会把账号 1
+进入 Configuration/Play 后保存的必要状态、最近 25 个压缩区块和位置快照重放给客户端，
+随后双向转发游戏包。接管开始后固件暂停该账号的自动移动、聊天和交互；客户端退出或由网页
+强制断开后，固件发送中立输入并自动恢复 bot 控制。网页的「真人接管代理」卡片会显示地址、
+缓存就绪状态、接管玩家和缓存占用。
+
+当前边界：
+
+- 只接管账号 1；账号 2 仍可独立挂机。
+- 同时只允许一名接管玩家，且只支持 Minecraft Java 1.21.11（协议 774）。
+- 为适配 ESP32-S3 N16R8，默认缓存上限为 3 MiB、区块上限为 25，不是完整世界镜像。
+- 代理登录本身没有密码验证，只应在可信 LAN 使用；不要把 25566 直接映射到公网。
+- 目前验证范围是无障碍、无高差、默认移动属性的平地移动。客户端本身会发送原版 20 Hz
+  移动序列，固件原样转发，已在本地 Paper 1.21.11 + Grim 环境通过接管/移动/恢复测试。
+
+可在 menuconfig 中通过 `MC_TAKEOVER_ENABLE` 关闭，或修改
+`MC_TAKEOVER_PORT`、`MC_TAKEOVER_CACHE_BYTES` 和 `MC_TAKEOVER_MAX_CHUNKS`。
+
 ## LAN HTTP 控制接口
 
 固件内置一个小型 HTTP 服务器（默认端口 80，可在 menuconfig 中关闭或改端口）。设备联网后，串口日志会打印控制台地址，局域网内任意浏览器（手机连同一 Wi-Fi 即可）打开：
@@ -129,6 +156,8 @@ http://<设备IP>/
 | `/account` | POST | 保存账号 JSON：`{"slot":0,"username":"bot1","password":"...","enabled":true,"auto_connect":true}`；省略 `password` 字段会保留原密码 |
 | `/account/connect?account=0` | POST | 立即登录指定账号 |
 | `/account/disconnect?account=0` | POST | 立即退出指定账号，并停止自动重连 |
+| `/takeover` | GET | 接管代理监听、缓存、玩家、控制状态，以及当前客户端的 `peer`、`stage`、`last_error_stage`、`last_error` |
+| `/takeover/disconnect` | POST | 强制断开当前代理连接（包括握手、状态查询、登录、配置或 Play 阶段）并恢复 bot 控制 |
 | `/status` | GET | JSON 状态：连接状态、坐标、当前动作、附近实体数、在线时长、堆内存、流量与心跳统计 |
 | `/log` | GET | 设备日志增量拉取：`?since=<游标>` 起始位置，响应头 `X-Log-Next` 带回新游标（首次用 `since=0`）。esp_log 全量镜像（含 Wi-Fi/协议栈日志），环形缓冲默认 16 KB（menuconfig 可调，有 PSRAM 时零内部内存开销） |
 | `/say` | POST | 请求体 = 聊天内容（UTF-8 纯文本，≤256 字节） |
@@ -194,6 +223,7 @@ ESP32-MC-Bot/
     ├── network_init.hpp / .cpp # 统一网络初始化接口（自适应切换 Wi-Fi 与 OpenEth）
     ├── account_manager.hpp / .cpp # 双账号 NVS 配置、独立连接任务与登录/退出管理
     ├── bot_control.hpp / .cpp # 双连接运行时控制与独立移动队列
+    ├── takeover_proxy.hpp / .cpp # 协议 774 单客户端接管、状态重放与双向转发
     ├── http_server.hpp / .cpp # LAN HTTP 控制接口（网页控制台 + REST）
     └── index.html             # 网页控制台（编译期打包进固件）
 ```
