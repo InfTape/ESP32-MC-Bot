@@ -23,6 +23,7 @@
 
 // ── 标准 C++ ─────────────────────────────────────────────────────────────────
 #include <cerrno>
+#include <cctype>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -413,10 +414,12 @@ const char* MinecraftConnection::StateName() const
 }
 
 void MinecraftConnection::Connect(const std::string& host, const std::uint16_t port,
-                                  const std::string& username)
+                                  const std::string& username,
+                                  const std::string& auth_password)
 {
     if (username.empty() || username.size() > 16)
         throw std::runtime_error("offline username must be 1-16 bytes");
+    auth_password_ = auth_password;
 
     socket_.Connect(host, port);
     ESP_LOGI(TAG, "[network] connected to %s:%" PRIu16, host.c_str(), port);
@@ -597,7 +600,17 @@ void MinecraftConnection::SendChatCommand(const std::string& command)
     Bytes payload;
     AppendString(payload, cmd);
     SendPacket(PacketId::PlayServerbound::ChatCommand, payload);
-    ESP_LOGI(TAG, "[play] sent ChatCommand: /%s", cmd.c_str());
+
+    const size_t separator = cmd.find(' ');
+    std::string verb = cmd.substr(0, separator);
+    for (char& ch : verb) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (verb == "login" || verb == "register") {
+        ESP_LOGI(TAG, "[play] sent ChatCommand: /%s [redacted]", verb.c_str());
+    } else {
+        ESP_LOGI(TAG, "[play] sent ChatCommand: /%s", cmd.c_str());
+    }
 }
 
 void MinecraftConnection::SendChatMessage(const std::string& message)
@@ -1350,12 +1363,8 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
     if (pid == PacketId::PlayClientbound::Login) {
         SendPacket(PacketId::PlayServerbound::PlayerLoaded);
         ESP_LOGI(TAG, "[play] Join Game received; Player Loaded sent");
-#ifdef CONFIG_MC_AUTHME_PASSWORD
-        if (std::string(CONFIG_MC_AUTHME_PASSWORD).length() > 0) {
-            std::string pass = CONFIG_MC_AUTHME_PASSWORD;
-            SendChatCommand("login " + pass);
-        }
-#endif
+        if (!auth_password_.empty())
+            SendChatCommand("login " + auth_password_);
         SendChatMessage("1");
         return;
     }

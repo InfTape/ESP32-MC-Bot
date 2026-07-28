@@ -18,9 +18,11 @@ dt{color:var(--muted)}
 dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 #st{font-weight:600}
 .row{display:flex;gap:8px;margin-top:8px}
-input{flex:1;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
+input:not([type="checkbox"]),select{flex:1;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
 button{padding:8px 14px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;cursor:pointer;white-space:nowrap}
 button.warn{background:var(--danger)}
+.check{display:flex;align-items:center;gap:6px;color:var(--muted);white-space:nowrap;cursor:pointer;user-select:none}
+.check input{appearance:auto;flex:0 0 auto;width:18px;height:18px;min-width:18px;margin:0;padding:0;accent-color:var(--accent);cursor:pointer}
 #msg{min-height:1.2em;color:var(--muted);font-size:13px;margin:10px 0 0;overflow-wrap:anywhere}
 details{color:var(--muted);font-size:13px;margin-top:10px}
 #log,#dlog{height:180px;overflow-y:auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -40,6 +42,24 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 </head>
 <body>
 <main>
+<div class="card">
+<p class="cardtitle">账号管理（最多两个账号，可同时在线）</p>
+<div class="row">
+<select id="accountSelect" onchange="switchAccount()"></select>
+<button onclick="accountConnect()">登录</button>
+<button class="warn" onclick="accountDisconnect()">退出</button>
+</div>
+<div class="row">
+<input id="accountUser" maxlength="16" placeholder="Minecraft 用户名">
+<input id="accountPass" type="password" maxlength="64" placeholder="密码留空表示不修改">
+</div>
+<div class="row">
+<label class="check"><input id="accountEnabled" type="checkbox">启用</label>
+<label class="check"><input id="accountAuto" type="checkbox">启动时自动登录</label>
+<button onclick="accountSave()">保存账号</button>
+</div>
+<p id="accountMsg" class="invlabel"></p>
+</div>
 <div class="card">
 <h1>ESP32-MC-Bot 控制台<small id="who"></small></h1>
 <dl style="margin-top:10px">
@@ -125,9 +145,54 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 <script src="/blockmap.js"></script>
 <script>
 const $=id=>document.getElementById(id);
+let selectedAccount=Number(localStorage.getItem('mcbot_account')||0);
+if(selectedAccount!==0&&selectedAccount!==1)selectedAccount=0;
+let accountCache=[];
 $('token').value=localStorage.getItem('mcbot_token')||'';
 function saveToken(){localStorage.setItem('mcbot_token',$('token').value);note('令牌已保存');poll();}
 function headers(){const t=$('token').value;return t?{'Authorization':'Bearer '+t}:{};}
+function apiUrl(path){return path+(path.includes('?')?'&':'?')+'account='+selectedAccount;}
+function accountNote(t,bad){const m=$('accountMsg');m.textContent=t;m.style.color=bad?'var(--danger)':'var(--muted)';}
+async function loadAccounts(fillForm=false){
+  try{
+    const r=await fetch('/accounts',{headers:headers()});
+    const s=await r.json();
+    if(!s.ok)return;
+    accountCache=s.accounts||[];
+    const sel=$('accountSelect');
+    sel.innerHTML=accountCache.map(a=>'<option value="'+a.id+'">账号 '+(a.id+1)+' · '+(a.username||'未配置')+' · '+(a.connected?'在线':(a.desired_online?'连接中':'离线'))+'</option>').join('');
+    sel.value=String(selectedAccount);
+    if(fillForm){
+      const a=accountCache[selectedAccount]||{};
+      $('accountUser').value=a.username||'';
+      $('accountPass').value='';
+      $('accountEnabled').checked=!!a.enabled;
+      $('accountAuto').checked=!!a.auto_connect;
+      $('accountPass').placeholder=a.password_set?'密码已保存；留空不修改':'AuthMe 密码（可留空）';
+    }
+  }catch(e){accountNote('账号列表读取失败：'+e.message,1);}
+}
+function switchAccount(){
+  selectedAccount=Number($('accountSelect').value)||0;
+  localStorage.setItem('mcbot_account',selectedAccount);
+  v3.y0=null;v3.slab=null;
+  loadAccounts(true);poll();pollInv();pollChunk();v3load();
+}
+async function accountSave(){
+  const body={slot:selectedAccount,username:$('accountUser').value.trim(),
+    enabled:$('accountEnabled').checked,auto_connect:$('accountAuto').checked};
+  if($('accountPass').value!=='')body.password=$('accountPass').value;
+  try{
+    const r=await fetch('/account',{method:'POST',
+      headers:{...headers(),'Content-Type':'application/json'},
+      body:JSON.stringify(body)});
+    const s=await r.json();
+    accountNote(s.ok?'账号已保存':s.error,!s.ok);
+    if(s.ok)loadAccounts(true);
+  }catch(e){accountNote('保存失败：'+e.message,1);}
+}
+async function accountConnect(){const s=await post('account/connect');accountNote(s.ok?'已请求登录':s.error,!s.ok);setTimeout(()=>loadAccounts(false),500);}
+async function accountDisconnect(){const s=await post('account/disconnect');accountNote(s.ok?'已退出并停止自动重连':s.error,!s.ok);setTimeout(()=>loadAccounts(false),500);}
 function note(t,bad){const m=$('msg');m.textContent=t;m.style.color=bad?'var(--danger)':'var(--muted)';}
 function fmtUp(s){const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+' 天 ':'')+h+' 时 '+m+' 分';}
 function fmtKiB(k){return k>=1048576?(k/1048576).toFixed(2)+' GiB':k>=1024?(k/1024).toFixed(1)+' MiB':k+' KiB';}
@@ -135,7 +200,7 @@ const STATE={play:'在线（Play）',configuration:'握手中（Configuration）
 const ACT={idle:'空闲',jump:'跳跃中',walk:'行走中'};
 async function poll(){
   try{
-    const r=await fetch('/status',{headers:headers()});
+    const r=await fetch(apiUrl('/status'),{headers:headers()});
     if(r.status===401){$('st').textContent='需要访问令牌';$('st').style.color='var(--danger)';note('请在下方「访问令牌」中填写 CONFIG_MC_HTTP_TOKEN',1);return;}
     const s=await r.json();
     $('st').textContent=STATE[s.state]||s.state;
@@ -153,7 +218,7 @@ async function poll(){
 }
 async function post(ep,body){
   try{
-    const r=await fetch('/'+ep,{method:'POST',headers:headers(),body:body||''});
+    const r=await fetch(apiUrl('/'+ep),{method:'POST',headers:headers(),body:body||''});
     return await r.json();
   }catch(e){return {ok:false,error:'请求失败：'+e.message};}
 }
@@ -221,7 +286,7 @@ async function runCli(t){
   if(p.special==='help'){HELP.forEach(h=>logLine(h));return;}
   if(p.special==='inv'){
     try{
-      const r=await fetch('/inventory',{headers:headers()});
+      const r=await fetch(apiUrl('/inventory'),{headers:headers()});
       const s=await r.json();
       if(!s.ok){logLine('✗ '+(s.error||'获取失败'),'err');return;}
       if(!s.slots.length){logLine('背包为空'+(s.synced?'':'（尚未同步）'));return;}
@@ -233,7 +298,7 @@ async function runCli(t){
   }
   if(p.special==='chunk'){
     try{
-      const r=await fetch('/chunk',{headers:headers()});
+      const r=await fetch(apiUrl('/chunk'),{headers:headers()});
       const s=await r.json();
       if(!s.ok){logLine('✗ '+(s.error||'获取失败'),'err');return;}
       if(!s.cached){logLine('区块未缓存：'+(s.hint||''));return;}
@@ -245,7 +310,7 @@ async function runCli(t){
   }
   if(p.special==='status'){
     try{
-      const r=await fetch('/status',{headers:headers()});
+      const r=await fetch(apiUrl('/status'),{headers:headers()});
       const s=await r.json();
       logLine('状态：'+(STATE[s.state]||s.state)+'｜动作：'+(ACT[s.action]||s.action)
         +'｜坐标：'+(s.has_pos?s.pos.map(v=>v.toFixed(1)).join(', '):'未同步')
@@ -300,7 +365,7 @@ async function holdSlot(i){
 }
 async function pollInv(){
   try{
-    const r=await fetch('/inventory',{headers:headers()});
+    const r=await fetch(apiUrl('/inventory'),{headers:headers()});
     const s=await r.json();
     if(!s.ok)return;
     $('invstate').textContent=s.synced?'':'（尚未从服务器同步）';
@@ -321,7 +386,7 @@ pollInv();setInterval(pollInv,3000);
 // ── 所在区块面板：/chunk 5 秒轮询 ──
 async function pollChunk(){
   try{
-    const r=await fetch('/chunk',{headers:headers()});
+    const r=await fetch(apiUrl('/chunk'),{headers:headers()});
     const s=await r.json();
     if(!s.ok)return;
     if(!s.cached){$('ckmeta').textContent='未缓存';$('ckon').textContent='–';$('ckcol').textContent=s.hint||'';return;}
@@ -445,11 +510,11 @@ function v3render(){
 }
 async function v3load(){
   try{
-    const st=await (await fetch('/status',{headers:headers()})).json();
+    const st=await (await fetch(apiUrl('/status'),{headers:headers()})).json();
     if(!st.has_pos){$('v3info').textContent='等待位置同步…';return;}
     v3.bot=st.pos;
     if(v3.y0===null)v3.y0=Math.floor(st.pos[1])-8;
-    const r=await fetch('/blocks?y0='+v3.y0+'&count='+v3.count,{headers:headers()});
+    const r=await fetch(apiUrl('/blocks?y0='+v3.y0+'&count='+v3.count),{headers:headers()});
     if(!r.ok){const e=await r.json().catch(()=>({}));$('v3info').textContent=e.error||('HTTP '+r.status);return;}
     v3.meta={cx:+r.headers.get('X-Chunk-X'),cz:+r.headers.get('X-Chunk-Z'),
              y0:+r.headers.get('X-Y0'),count:+r.headers.get('X-Count')};
@@ -519,7 +584,7 @@ async function act(ep){
   const text=$('text').value.trim();
   if(!text){note('请输入内容',1);return;}
   try{
-    const r=await fetch('/'+ep,{method:'POST',headers:headers(),body:text});
+    const r=await fetch(apiUrl('/'+ep),{method:'POST',headers:headers(),body:text});
     const s=await r.json();
     if(s.ok){note((ep==='say'?'聊天已发送：':'指令已发送：')+text);$('text').value='';}
     else note(s.error||('HTTP '+r.status),1);
@@ -528,12 +593,13 @@ async function act(ep){
 async function reconnect(){
   if(!confirm('确定掐断当前连接并重连？'))return;
   try{
-    const r=await fetch('/reconnect',{method:'POST',headers:headers()});
+    const r=await fetch(apiUrl('/reconnect'),{method:'POST',headers:headers()});
     const s=await r.json();
     note(s.ok?'已断开，约 5 秒后自动重连':(s.error||('HTTP '+r.status)),!s.ok);
   }catch(e){note('请求失败：'+e.message,1);}
 }
 $('text').addEventListener('keydown',e=>{if(e.key==='Enter')act('say');});
+loadAccounts(true);setInterval(()=>loadAccounts(false),3000);
 poll();setInterval(poll,3000);
 </script>
 </body>

@@ -41,6 +41,8 @@
 #include "esp_timer.h"
 
 #include "bot_control.hpp"
+#include "account_manager.hpp"
+#include "cJSON.h"
 #include "log_buffer.hpp"
 
 // 物品注册表 ID → 名称、方块状态 ID → 方块名（生成文件，协议 774）
@@ -124,6 +126,20 @@ static bool read_body(httpd_req_t* req, char* buf, const std::size_t buf_size)
     return true;
 }
 
+static std::size_t account_index(httpd_req_t* req)
+{
+    char query[192] = {};
+    char value[8] = {};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "account", value, sizeof(value)) == ESP_OK) {
+        const long account = strtol(value, nullptr, 10);
+        if (account >= 0 &&
+            account < static_cast<long>(account_manager::kMaxAccounts))
+            return static_cast<std::size_t>(account);
+    }
+    return 0;
+}
+
 static esp_err_t send_action_result(httpd_req_t* req, const bot_control::SendResult result)
 {
     switch (result) {
@@ -159,11 +175,120 @@ static esp_err_t index_get(httpd_req_t* req)
     return httpd_resp_send(req, kIndexHtml, HTTPD_RESP_USE_STRLEN);
 }
 
+static esp_err_t accounts_get(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+    char json[768];
+    std::size_t used = static_cast<std::size_t>(
+        snprintf(json, sizeof(json), "{\"ok\":true,\"accounts\":["));
+    for (std::size_t i = 0; i < account_manager::kMaxAccounts; ++i) {
+        account_manager::AccountInfo info{};
+        account_manager::GetInfo(i, &info);
+        const bot_control::Status st = bot_control::GetStatus(i);
+        const int n = snprintf(
+            json + used, sizeof(json) - used,
+            "%s{\"id\":%u,\"username\":\"%s\",\"configured\":%s,"
+            "\"enabled\":%s,\"auto_connect\":%s,\"desired_online\":%s,"
+            "\"password_set\":%s,\"connected\":%s,\"state\":\"%s\"}",
+            i == 0 ? "" : ",", static_cast<unsigned>(i), info.username,
+            info.configured ? "true" : "false",
+            info.enabled ? "true" : "false",
+            info.auto_connect ? "true" : "false",
+            info.desired_online ? "true" : "false",
+            info.password_set ? "true" : "false",
+            st.connected ? "true" : "false", st.state);
+        if (n < 0 || used + static_cast<std::size_t>(n) >= sizeof(json))
+            return send_json(req, "500 Internal Server Error",
+                             "{\"ok\":false,\"error\":\"response overflow\"}");
+        used += static_cast<std::size_t>(n);
+    }
+    snprintf(json + used, sizeof(json) - used, "]}");
+    return send_json(req, "200 OK", json);
+}
+
+static esp_err_t account_update_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+    char body[512];
+    if (!read_body(req, body, sizeof(body)))
+        return send_json(req, "413 Payload Too Large",
+                         "{\"ok\":false,\"error\":\"account payload too large\"}");
+
+    cJSON* root = cJSON_Parse(body);
+    if (root == nullptr)
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"invalid JSON\"}");
+    cJSON* slot = cJSON_GetObjectItemCaseSensitive(root, "slot");
+    cJSON* username = cJSON_GetObjectItemCaseSensitive(root, "username");
+    cJSON* password = cJSON_GetObjectItemCaseSensitive(root, "password");
+    cJSON* enabled = cJSON_GetObjectItemCaseSensitive(root, "enabled");
+    cJSON* auto_connect =
+        cJSON_GetObjectItemCaseSensitive(root, "auto_connect");
+
+    if (!cJSON_IsNumber(slot) || !cJSON_IsString(username) ||
+        !cJSON_IsBool(enabled) || !cJSON_IsBool(auto_connect) ||
+        (password != nullptr && !cJSON_IsString(password))) {
+        cJSON_Delete(root);
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"missing or invalid fields\"}");
+    }
+
+    const int slot_number = slot->valueint;
+    if (slot_number < 0 ||
+        slot_number >= static_cast<int>(account_manager::kMaxAccounts)) {
+        cJSON_Delete(root);
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"invalid account\"}");
+    }
+    const std::string user = username->valuestring;
+    std::string password_value;
+    const std::string* password_ptr = nullptr;
+    if (password != nullptr) {
+        password_value = password->valuestring;
+        password_ptr = &password_value;
+    }
+    std::string error;
+    const bool ok = account_manager::Update(
+        static_cast<std::size_t>(slot_number), user, password_ptr,
+        cJSON_IsTrue(enabled), cJSON_IsTrue(auto_connect), &error);
+    cJSON_Delete(root);
+    if (!ok) {
+        char response[192];
+        snprintf(response, sizeof(response),
+                 "{\"ok\":false,\"error\":\"%s\"}", error.c_str());
+        return send_json(req, "400 Bad Request", response);
+    }
+    return send_json(req, "200 OK", "{\"ok\":true}");
+}
+
+static esp_err_t account_connect_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+    std::string error;
+    if (!account_manager::Connect(account_index(req), &error)) {
+        char response[192];
+        snprintf(response, sizeof(response),
+                 "{\"ok\":false,\"error\":\"%s\"}", error.c_str());
+        return send_json(req, "409 Conflict", response);
+    }
+    return send_json(req, "200 OK", "{\"ok\":true}");
+}
+
+static esp_err_t account_disconnect_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+    account_manager::Disconnect(account_index(req));
+    return send_json(req, "200 OK", "{\"ok\":true}");
+}
+
 static esp_err_t status_get(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
 
-    const bot_control::Status st = bot_control::GetStatus();
+    const std::size_t account = account_index(req);
+    const bot_control::Status st = bot_control::GetStatus(account);
+    account_manager::AccountInfo info{};
+    account_manager::GetInfo(account, &info);
     const long long uptime_s = esp_timer_get_time() / 1000000LL;
 
     char json[640];
@@ -181,7 +306,7 @@ static esp_err_t status_get(httpd_req_t* req)
              static_cast<unsigned long long>(st.rx_bytes / 1024ULL),
              static_cast<unsigned long long>(st.keepalives),
              static_cast<unsigned long long>(st.pings),
-             CONFIG_MC_HOST, CONFIG_MC_PORT, CONFIG_MC_USERNAME);
+             CONFIG_MC_HOST, CONFIG_MC_PORT, info.username);
     return send_json(req, "200 OK", json);
 }
 
@@ -231,8 +356,9 @@ static esp_err_t text_post(httpd_req_t* req, const bool as_command)
         return send_json(req, "400 Bad Request",
                          "{\"ok\":false,\"error\":\"请求体为空\"}");
 
-    const auto result = as_command ? bot_control::Command(body)
-                                   : bot_control::Say(body);
+    const std::size_t account = account_index(req);
+    const auto result = as_command ? bot_control::Command(body, account)
+                                   : bot_control::Say(body, account);
     return send_action_result(req, result);
 }
 
@@ -242,7 +368,7 @@ static esp_err_t cmd_post(httpd_req_t* req) { return text_post(req, true);  }
 static esp_err_t jump_post(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
-    return send_action_result(req, bot_control::Jump());
+    return send_action_result(req, bot_control::Jump(account_index(req)));
 }
 
 /// "north|south|east|west [距离]"（方向词可缩写为首字母）或 "dx dz"
@@ -283,7 +409,7 @@ static esp_err_t walk_post(httpd_req_t* req)
     if (!parse_walk(body, &dx, &dz))
         return send_json(req, "400 Bad Request",
                          "{\"ok\":false,\"error\":\"无法解析，或总距离超出 0~32 格\"}");
-    return send_action_result(req, bot_control::Walk(dx, dz));
+    return send_action_result(req, bot_control::Walk(dx, dz, account_index(req)));
 }
 
 static esp_err_t use_post(httpd_req_t* req)
@@ -296,14 +422,15 @@ static esp_err_t use_post(httpd_req_t* req)
                          "{\"ok\":false,\"error\":\"请求体过长\"}");
 
     if (body[0] == '\0')  // 空请求体 = 右键使用手持物品
-        return send_action_result(req, bot_control::UseItem());
+        return send_action_result(req, bot_control::UseItem(account_index(req)));
 
     int x = 0, y = 0, z = 0, face = 1;
     const int matched = sscanf(body, "%d %d %d %d", &x, &y, &z, &face);
     if (matched < 3 || face < 0 || face > 5)
         return send_json(req, "400 Bad Request",
                          "{\"ok\":false,\"error\":\"格式：空 = 右键手持物；或 x y z [face 0-5]\"}");
-    return send_action_result(req, bot_control::UseOnBlock(x, y, z, face));
+    return send_action_result(
+        req, bot_control::UseOnBlock(x, y, z, face, account_index(req)));
 }
 
 static esp_err_t inventory_get(httpd_req_t* req)
@@ -311,7 +438,7 @@ static esp_err_t inventory_get(httpd_req_t* req)
     if (!auth_ok(req)) return reject_unauthorized(req);
 
     mc::MinecraftConnection::InventoryView view{};
-    if (!bot_control::GetInventory(&view))
+    if (!bot_control::GetInventory(&view, account_index(req)))
         return send_json(req, "503 Service Unavailable",
                          "{\"ok\":false,\"error\":\"未连接服务器（正在重连间隙）\"}");
 
@@ -357,7 +484,8 @@ static esp_err_t chunk_get(httpd_req_t* req)
     if (!auth_ok(req)) return reject_unauthorized(req);
 
     mc::MinecraftConnection::ChunkStatus st{};
-    if (!bot_control::GetChunk(&st))
+    const std::size_t account = account_index(req);
+    if (!bot_control::GetChunk(&st, account))
         return send_json(req, "503 Service Unavailable",
                          "{\"ok\":false,\"error\":\"未连接服务器（正在重连间隙）\"}");
     if (!st.cached)
@@ -367,7 +495,8 @@ static esp_err_t chunk_get(httpd_req_t* req)
 
     static std::uint16_t column[24 * 16];   // httpd 单任务串行,静态缓冲安全
     std::int32_t base_y = 0;
-    const int n = bot_control::GetChunkColumn(column, 24 * 16, &base_y);
+    const int n = bot_control::GetChunkColumn(
+        column, 24 * 16, &base_y, account);
 
     constexpr std::size_t kCap = 4096;
     char* json = static_cast<char*>(
@@ -404,7 +533,7 @@ static esp_err_t chunk_get(httpd_req_t* req)
 
     // 站立信息：脚下 / 脚 / 头（依赖 /status 的 pos.y；直接由列给出）
     if (n > 0) {
-        bot_control::Status s = bot_control::GetStatus();
+        bot_control::Status s = bot_control::GetStatus(account);
         const int feet = static_cast<int>(std::floor(s.y)) - base_y;
         if (s.has_pos && feet - 1 >= 0 && feet + 1 < n)
             snprintf(json + used, kCap - used,
@@ -436,7 +565,8 @@ static esp_err_t blocks_get(httpd_req_t* req)
     if (!auth_ok(req)) return reject_unauthorized(req);
 
     mc::MinecraftConnection::ChunkStatus st{};
-    if (!bot_control::GetChunk(&st) || !st.cached || !st.current)
+    const std::size_t account = account_index(req);
+    if (!bot_control::GetChunk(&st, account) || !st.cached || !st.current)
         return send_json(req, "409 Conflict",
                          "{\"ok\":false,\"error\":\"所在区块暂无缓存\"}");
 
@@ -469,7 +599,8 @@ static esp_err_t blocks_get(httpd_req_t* req)
     // 逐层流式输出:常驻内存只有这 512 字节(httpd 任务串行,静态安全)
     static std::uint16_t layer[256];
     for (long y = y0; y < y0 + count; ++y) {
-        if (!bot_control::GetSlabLayer(static_cast<std::int32_t>(y), layer))
+        if (!bot_control::GetSlabLayer(
+                static_cast<std::int32_t>(y), layer, account))
             std::memset(layer, 0, sizeof(layer));   // 失效层补 air,保长度可预期
         if (httpd_resp_send_chunk(req, reinterpret_cast<const char*>(layer),
                                   sizeof(layer)) != ESP_OK)
@@ -490,7 +621,8 @@ static esp_err_t hold_post(httpd_req_t* req)
     if (sscanf(body, "%d", &slot) != 1 || slot < 0 || slot > 8)
         return send_json(req, "400 Bad Request",
                          "{\"ok\":false,\"error\":\"槽位须为 0-8\"}");
-    return send_action_result(req, bot_control::HoldSlot(slot));
+    return send_action_result(
+        req, bot_control::HoldSlot(slot, account_index(req)));
 }
 
 static esp_err_t attack_post(httpd_req_t* req)
@@ -499,7 +631,8 @@ static esp_err_t attack_post(httpd_req_t* req)
 
     std::int32_t entity_id = 0;
     double       distance  = 0.0;
-    const auto result = bot_control::Attack(&entity_id, &distance);
+    const auto result =
+        bot_control::Attack(&entity_id, &distance, account_index(req));
     if (result != bot_control::SendResult::Ok)
         return send_action_result(req, result);
 
@@ -514,7 +647,7 @@ static esp_err_t reconnect_post(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
 
-    if (!bot_control::RequestReconnect())
+    if (!bot_control::RequestReconnect(account_index(req)))
         return send_json(req, "503 Service Unavailable",
                          "{\"ok\":false,\"error\":\"当前没有活跃连接\"}");
     ESP_LOGW(TAG, "reconnect requested via HTTP");
@@ -529,10 +662,10 @@ void http_server_start()
     config.server_port     = CONFIG_MC_HTTP_PORT;
     config.stack_size      = 8192;   // handler 内有 640B JSON + 257B body 缓冲
     config.lru_purge_enable = true;
-    // HTTPD reserves another three sockets internally. Keep one descriptor for
-    // the Minecraft connection and one spare within LWIP's default 10 sockets.
-    config.max_open_sockets = 5;
-    config.max_uri_handlers = 16;
+    // HTTPD reserves three sockets internally. Leave room for two Minecraft
+    // sessions and one accept descriptor within LWIP's default 10 sockets.
+    config.max_open_sockets = 4;
+    config.max_uri_handlers = 24;
 
     httpd_handle_t server = nullptr;
     const esp_err_t err = httpd_start(&server, &config);
@@ -543,6 +676,10 @@ void http_server_start()
 
     static const httpd_uri_t kRoutes[] = {
         { .uri = "/",          .method = HTTP_GET,  .handler = index_get,     .user_ctx = nullptr },
+        { .uri = "/accounts",  .method = HTTP_GET,  .handler = accounts_get,  .user_ctx = nullptr },
+        { .uri = "/account",   .method = HTTP_POST, .handler = account_update_post, .user_ctx = nullptr },
+        { .uri = "/account/connect", .method = HTTP_POST, .handler = account_connect_post, .user_ctx = nullptr },
+        { .uri = "/account/disconnect", .method = HTTP_POST, .handler = account_disconnect_post, .user_ctx = nullptr },
         { .uri = "/status",    .method = HTTP_GET,  .handler = status_get,    .user_ctx = nullptr },
         { .uri = "/log",       .method = HTTP_GET,  .handler = log_get,       .user_ctx = nullptr },
         { .uri = "/inventory", .method = HTTP_GET,  .handler = inventory_get, .user_ctx = nullptr },

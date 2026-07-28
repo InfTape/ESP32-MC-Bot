@@ -85,7 +85,8 @@ public:
     ~MinecraftConnection();
 
     /// 握手 + Login Start，完成后可调用 Run()
-    void Connect(const std::string& host, std::uint16_t port, const std::string& username);
+    void Connect(const std::string& host, std::uint16_t port,
+                 const std::string& username, const std::string& auth_password = {});
 
     /// 主循环，阻塞直到 running=false 或服务器断开
     void Run(const volatile bool& running);
@@ -217,6 +218,7 @@ private:
     volatile State state_                = State::Login;
     volatile bool has_position_          = false;
     std::int32_t  compression_threshold_ = -1;
+    std::string   auth_password_;
     std::uint64_t received_wire_bytes_   = 0;
     std::uint64_t ping_count_            = 0;
     std::uint64_t keepalive_count_       = 0;

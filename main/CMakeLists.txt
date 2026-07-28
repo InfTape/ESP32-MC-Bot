@@ -4,6 +4,7 @@ idf_component_register(
         "mc_protocol.cpp"
         "network_init.cpp"
         "bot_control.cpp"
+        "account_manager.cpp"
         "http_server.cpp"
         "log_buffer.cpp"
         "slot_reader.cpp"
@@ -29,4 +30,5 @@ idf_component_register(
         # LAN HTTP 控制接口
         esp_http_server
         esp_timer
+        json
 )

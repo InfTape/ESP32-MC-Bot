@@ -54,7 +54,8 @@ idf.py menuconfig
 - 勾选 **`使用 Wi-Fi STA 联网`**
 - 填入你家里的 **`Wi-Fi SSID`** 和 **`Wi-Fi 密码`**
 - 设置 **`目标服务器域名/IP`** (例如 `3c3u.org`) 与 **`端口`** (`25565`)
-- 设置 **`游戏用户名`** (`aaa111`) 与 **`AuthMe 登录密码`** (`114515`)
+- 设置首个账号的 **`游戏用户名`** 与 **`AuthMe 登录密码`**
+  - 这两项只在 NVS 尚无账号数据时用于初始化账号 1；之后可在网页中管理两个账号
 - （可选）**`启用 LAN HTTP 控制接口`** 默认开启，可在此修改端口或设置访问令牌
 
 按 `S` 保存，按 `Q` 退出。
@@ -117,11 +118,17 @@ python -m unittest discover -s tests -v
 http://<设备IP>/
 ```
 
-网页控制台每 3 秒自动刷新状态，支持发送聊天/指令、方向步行/跳跃/右键使用/左键攻击按钮与一键断线重连；页面有一个命令行（输入 `help` 查看用法，支持 ↑/↓ 历史），可触达全部功能——包括按钮覆盖不到的对角线步行 `walk dx dz` 与指定方块交互 `use x y z face`；底部「设备日志」面板实时镜像 esp_log 输出（2 秒增量拉取、支持暂停/清屏、贴底自动跟随滚动），不插串口线也能远程 debug。也可以直接调 REST 接口：
+网页控制台可保存并独立运行两个离线账号；账号名、密码、启用状态和自动登录设置保存在 NVS。页面切换账号后，状态、移动、背包和交互操作都会作用于所选账号，两个账号可以同时在线。接口和日志不会回传登录密码，保存时密码留空会保留原密码。
+
+网页控制台每 3 秒自动刷新状态，支持发送聊天/指令、方向步行/跳跃/右键使用/左键攻击按钮与一键断线重连；页面有一个命令行（输入 `help` 查看用法，支持 ↑/↓ 历史），可触达全部功能——包括按钮覆盖不到的对角线步行 `walk dx dz` 与指定方块交互 `use x y z face`；底部「设备日志」面板实时镜像 esp_log 输出（2 秒增量拉取、支持暂停/清屏、贴底自动跟随滚动），不插串口线也能远程 debug。也可以直接调 REST 接口。除 `/accounts` 和账号管理接口外，下表中的账号相关端点都接受 `?account=0` 或 `?account=1`；省略时使用账号 0：
 
 | 端点 | 方法 | 说明 |
 |---|---|---|
 | `/` | GET | 网页控制台（内嵌固件，无外部依赖） |
+| `/accounts` | GET | 两个账号槽的公开配置与连接状态；仅返回 `password_set`，绝不返回密码 |
+| `/account` | POST | 保存账号 JSON：`{"slot":0,"username":"bot1","password":"...","enabled":true,"auto_connect":true}`；省略 `password` 字段会保留原密码 |
+| `/account/connect?account=0` | POST | 立即登录指定账号 |
+| `/account/disconnect?account=0` | POST | 立即退出指定账号，并停止自动重连 |
 | `/status` | GET | JSON 状态：连接状态、坐标、当前动作、附近实体数、在线时长、堆内存、流量与心跳统计 |
 | `/log` | GET | 设备日志增量拉取：`?since=<游标>` 起始位置，响应头 `X-Log-Next` 带回新游标（首次用 `since=0`）。esp_log 全量镜像（含 Wi-Fi/协议栈日志），环形缓冲默认 16 KB（menuconfig 可调，有 PSRAM 时零内部内存开销） |
 | `/say` | POST | 请求体 = 聊天内容（UTF-8 纯文本，≤256 字节） |
@@ -141,6 +148,10 @@ http://<设备IP>/
 
 ```bash
 curl http://192.168.1.50/status
+curl http://192.168.1.50/accounts
+curl -X POST http://192.168.1.50/account -H 'Content-Type: application/json' \
+  --data '{"slot":1,"username":"bot2","password":"change-me","enabled":true,"auto_connect":true}'
+curl -X POST 'http://192.168.1.50/account/connect?account=1'
 curl -X POST http://192.168.1.50/say --data '大家好'
 curl -X POST http://192.168.1.50/cmd --data '/spawn'
 curl -X POST http://192.168.1.50/jump
@@ -178,10 +189,11 @@ ESP32-MC-Bot/
 ├── sdkconfig.defaults         # 实体硬件默认配置（开启 Wi-Fi 与 PSRAM 动态托管）
 ├── sdkconfig.defaults.qemu    # 电脑 QEMU 仿真覆盖配置（使用 OpenEth 虚拟以太网）
 └── main/
-    ├── main.cpp               # 程序入口 app_main、自动断线重连外层循环与任务调度
+    ├── main.cpp               # 程序入口 app_main、网络与双账号任务调度
     ├── mc_protocol.hpp / .cpp # Minecraft 1.21.11 (774) 底层协议解包/打包/Zlib解压与过滤逻辑
     ├── network_init.hpp / .cpp # 统一网络初始化接口（自适应切换 Wi-Fi 与 OpenEth）
-    ├── bot_control.hpp / .cpp # 运行时控制注册表（跨任务安全地注入聊天/指令/重连）
+    ├── account_manager.hpp / .cpp # 双账号 NVS 配置、独立连接任务与登录/退出管理
+    ├── bot_control.hpp / .cpp # 双连接运行时控制与独立移动队列
     ├── http_server.hpp / .cpp # LAN HTTP 控制接口（网页控制台 + REST）
     └── index.html             # 网页控制台（编译期打包进固件）
 ```

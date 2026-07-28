@@ -106,7 +106,8 @@ class FlatMovementTest(unittest.TestCase):
         self.assertRegex(
             BOT_CONTROL,
             r"(?s)if \(walk_first_tick\).*?"
-            r"TickUnderLock\(0, true, 0\.0, 0\.0, 0\.0,\s*true, &walk_yaw\)",
+            r"TickUnderLock\(account, 0, true, 0\.0, 0\.0, 0\.0,\s*"
+            r"true, &walk_yaw\)",
         )
 
 
