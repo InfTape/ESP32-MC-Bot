@@ -87,9 +87,12 @@ constexpr int kStatusPingTimeoutMs = 750;
 constexpr int kLoginTimeoutMs = 10000;
 constexpr int kConfigurationTimeoutMs = 15000;
 constexpr int kPlayTimeoutMs = 30000;
-constexpr std::size_t kOutboundQueueDepth = 8;
-constexpr std::size_t kOutboundQueueByteLimit = 2 * 1024 * 1024;
-constexpr int kOutboundQueueWaitMs = 250;
+// The byte budget is the real memory guard. World/backend transitions can
+// burst hundreds of tiny packets, so a shallow item-count limit would close a
+// healthy downstream while almost all of the byte budget is still unused.
+constexpr std::size_t kOutboundQueueDepth = 512;
+constexpr std::size_t kOutboundQueueByteLimit = 4 * 1024 * 1024;
+constexpr int kOutboundQueueWaitMs = 256;
 enum class SessionStage : std::uint8_t {
     Idle,
     Handshake,

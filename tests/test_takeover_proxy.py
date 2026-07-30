@@ -174,8 +174,12 @@ class TakeoverProxyTest(unittest.TestCase):
         ]
         self.assertIn("EnqueueClientboundFrame", upstream)
         self.assertNotIn("SendRawFrame(", upstream)
-        self.assertIn("kOutboundQueueDepth", PROXY)
-        self.assertIn("kOutboundQueueByteLimit", PROXY)
+        self.assertIn("kOutboundQueueDepth = 512", PROXY)
+        self.assertIn(
+            "kOutboundQueueByteLimit = 4 * 1024 * 1024",
+            PROXY,
+        )
+        self.assertIn("kOutboundQueueWaitMs = 256", PROXY)
         self.assertIn("ClientboundSenderTask", PROXY)
         self.assertIn('"mc_takeover_tx"', PROXY)
 
