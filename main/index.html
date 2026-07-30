@@ -229,6 +229,7 @@ async function pollTakeover(){
     $('takeError').style.color=s.last_error?'var(--danger)':'inherit';
     $('takeCache').textContent=(s.cache_bytes/1024).toFixed(0)+' KiB · 配置 '+s.config_frames+
       ' · 启动 '+s.bootstrap_frames+' · 区块 '+s.chunks+
+      ' · 玩家 '+s.player_entities+
       (s.has_view_center?' · 中心 '+s.view_center.join(',')+' · 视距 '+s.view_distance:'');
   }catch(e){$('takeState').textContent='设备无响应';$('takeState').style.color='var(--danger)';}
 }

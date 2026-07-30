@@ -31,6 +31,8 @@ struct Status {
     std::size_t config_frames;
     std::size_t bootstrap_frames;
     std::size_t chunks;
+    std::size_t player_list_frames;
+    std::size_t player_entities;
 };
 
 void Init();

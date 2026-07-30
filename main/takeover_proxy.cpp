@@ -1,6 +1,7 @@
 #include "takeover_proxy.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cinttypes>
@@ -45,22 +46,36 @@ constexpr std::int32_t kConfigClientboundKeepAlive = 4;
 constexpr std::int32_t kConfigClientboundPing = 5;
 constexpr std::int32_t kConfigServerboundFinish = 3;
 
+constexpr std::int32_t kPlayClientboundAddEntity = 1;
 constexpr std::int32_t kPlayClientboundChunkBatchFinished = 11;
 constexpr std::int32_t kPlayClientboundChunkBatchStart = 12;
 constexpr std::int32_t kPlayClientboundContainerContent = 18;
 constexpr std::int32_t kPlayClientboundContainerSlot = 20;
 constexpr std::int32_t kPlayClientboundDisconnect = 32;
+constexpr std::int32_t kPlayClientboundEntityPositionSync = 35;
 constexpr std::int32_t kPlayClientboundUnloadChunk = 37;
 constexpr std::int32_t kPlayClientboundKeepAlive = 43;
 constexpr std::int32_t kPlayClientboundChunk = 44;
 constexpr std::int32_t kPlayClientboundLogin = 48;
+constexpr std::int32_t kPlayClientboundMoveEntityPos = 51;
+constexpr std::int32_t kPlayClientboundMoveEntityPosRot = 52;
+constexpr std::int32_t kPlayClientboundMoveEntityRot = 54;
 constexpr std::int32_t kPlayClientboundPing = 59;
+constexpr std::int32_t kPlayClientboundPlayerRemove = 67;
+constexpr std::int32_t kPlayClientboundPlayerInfo = 68;
 constexpr std::int32_t kPlayClientboundPosition = 70;
+constexpr std::int32_t kPlayClientboundRemoveEntities = 75;
+constexpr std::int32_t kPlayClientboundRotateHead = 81;
 constexpr std::int32_t kPlayClientboundSetChunkCacheCenter = 92;
 constexpr std::int32_t kPlayClientboundSetChunkCacheRadius = 93;
+constexpr std::int32_t kPlayClientboundEntityMetadata = 97;
+constexpr std::int32_t kPlayClientboundEntityVelocity = 99;
+constexpr std::int32_t kPlayClientboundEntityEquipment = 100;
 constexpr std::int32_t kPlayClientboundHeldSlot = 103;
 constexpr std::int32_t kPlayClientboundPlayerInventory = 106;
 constexpr std::int32_t kPlayClientboundStartConfiguration = 116;
+constexpr std::int32_t kPlayClientboundTeleportEntity = 123;
+constexpr std::int32_t kPlayClientboundEntityAttributes = 129;
 
 constexpr std::int32_t kPlayServerboundAcceptTeleport = 0;
 constexpr std::int32_t kPlayServerboundChunkBatchAck = 10;
@@ -79,6 +94,13 @@ constexpr std::int32_t kLocalTakeoverTeleportId = 0x3fffffff;
 
 constexpr std::size_t kBootstrapLimit = 512 * 1024;
 constexpr std::size_t kMaxServerboundPacket = 256 * 1024;
+constexpr std::int32_t kPlayerEntityType = 155;
+constexpr std::size_t kMaxCachedPlayerEntities = 128;
+constexpr std::size_t kMaxCachedPlayerProfiles = 128;
+constexpr std::size_t kMaxEntityStateFrames = 64;
+constexpr std::size_t kMaxPlayerListLifecycleFrames = 256;
+constexpr std::size_t kPeekPrefixCapacity = 96;
+constexpr std::int32_t kDownstreamViewDistance = 4;
 // Modded clients may open a silent TCP probe immediately before the real
 // Minecraft connection. Keep it short so that probe cannot make the login
 // socket sit in the listener backlog until the client gives up.
@@ -114,6 +136,22 @@ struct CachedChunk {
 
 struct LatestFrame {
     std::int32_t packet_id;
+    Frame frame;
+};
+
+struct CachedPlayerEntity {
+    std::int32_t entity_id;
+    double x, y, z;
+    double dx, dy, dz;
+    float yaw, pitch;
+    bool on_ground;
+    Frame player_info;
+    Frame spawn;
+    std::vector<Frame> state_frames;
+};
+
+struct CachedPlayerProfile {
+    std::array<std::uint8_t, 16> uuid;
     Frame frame;
 };
 
@@ -162,6 +200,10 @@ std::vector<Frame> s_bootstrap_frames;
 std::vector<CachedChunk> s_chunks;
 std::vector<LatestFrame> s_latest_frames;
 Frame s_latest_position;
+std::vector<Frame> s_player_list_lifecycle_frames;
+std::vector<LatestFrame> s_player_list_latest_frames;
+std::vector<CachedPlayerProfile> s_player_profiles;
+std::vector<CachedPlayerEntity> s_player_entities;
 
 struct Lock {
     Lock()
@@ -297,6 +339,46 @@ std::int32_t ReadBigEndianInt(const std::uint8_t* data)
         static_cast<std::uint32_t>(data[3]));
 }
 
+std::int16_t ReadBigEndianShort(const std::uint8_t* data)
+{
+    return static_cast<std::int16_t>(
+        (static_cast<std::uint16_t>(data[0]) << 8U) |
+        static_cast<std::uint16_t>(data[1]));
+}
+
+std::uint64_t ReadBigEndianLong(const std::uint8_t* data)
+{
+    std::uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        value = (value << 8U) | static_cast<std::uint64_t>(data[i]);
+    return value;
+}
+
+double ReadBigEndianDouble(const std::uint8_t* data)
+{
+    const std::uint64_t bits = ReadBigEndianLong(data);
+    double value = 0.0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+float ReadBigEndianFloat(const std::uint8_t* data)
+{
+    const std::uint32_t bits =
+        (static_cast<std::uint32_t>(data[0]) << 24U) |
+        (static_cast<std::uint32_t>(data[1]) << 16U) |
+        (static_cast<std::uint32_t>(data[2]) << 8U) |
+        static_cast<std::uint32_t>(data[3]);
+    float value = 0.0F;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+float DecodeEntityAngle(const std::uint8_t value)
+{
+    return static_cast<float>(value) * (360.0F / 256.0F);
+}
+
 bool PeekPacket(const Frame& frame, const std::int32_t threshold,
                 std::int32_t* packet_id, std::uint8_t* prefix,
                 std::size_t* prefix_length)
@@ -321,10 +403,11 @@ bool PeekPacket(const Frame& frame, const std::int32_t threshold,
             stream.avail_in =
                 static_cast<uInt>(frame.size() - frame_offset);
             stream.next_out = reinterpret_cast<Bytef*>(prefix);
-            stream.avail_out = 32;
+            stream.avail_out = kPeekPrefixCapacity;
             if (inflateInit(&stream) != Z_OK) return false;
             const int result = inflate(&stream, Z_SYNC_FLUSH);
-            const std::size_t produced = 32 - stream.avail_out;
+            const std::size_t produced =
+                kPeekPrefixCapacity - stream.avail_out;
             inflateEnd(&stream);
             if ((result != Z_OK && result != Z_STREAM_END) || produced == 0)
                 return false;
@@ -333,12 +416,21 @@ bool PeekPacket(const Frame& frame, const std::int32_t threshold,
         }
     }
 
-    const std::size_t copy_length = std::min<std::size_t>(packet_length, 32);
+    const std::size_t copy_length =
+        std::min<std::size_t>(packet_length, kPeekPrefixCapacity);
     if (packet != prefix)
         std::memcpy(prefix, packet, copy_length);
     *prefix_length = copy_length;
     std::size_t packet_offset = 0;
     return ReadVarIntBuffer(prefix, copy_length, &packet_offset, packet_id);
+}
+
+std::size_t CachedEntityBytes(const CachedPlayerEntity& entity)
+{
+    std::size_t bytes = entity.player_info.size() + entity.spawn.size();
+    for (const Frame& frame : entity.state_frames)
+        bytes += frame.size();
+    return bytes;
 }
 
 void ClearPlayCachesLocked()
@@ -355,6 +447,18 @@ void ClearPlayCachesLocked()
     s_latest_frames.clear();
     s_cache_bytes -= s_latest_position.size();
     s_latest_position.clear();
+    for (const Frame& frame : s_player_list_lifecycle_frames)
+        s_cache_bytes -= frame.size();
+    s_player_list_lifecycle_frames.clear();
+    for (const LatestFrame& latest : s_player_list_latest_frames)
+        s_cache_bytes -= latest.frame.size();
+    s_player_list_latest_frames.clear();
+    for (const CachedPlayerProfile& profile : s_player_profiles)
+        s_cache_bytes -= profile.frame.size();
+    s_player_profiles.clear();
+    for (const CachedPlayerEntity& entity : s_player_entities)
+        s_cache_bytes -= CachedEntityBytes(entity);
+    s_player_entities.clear();
     s_has_view_center = false;
     s_view_center_x = 0;
     s_view_center_z = 0;
@@ -415,6 +519,320 @@ bool ReserveEssentialLocked(const std::size_t bytes)
         return false;
     }
     return true;
+}
+
+void ErasePlayerEntityLocked(
+    const std::vector<CachedPlayerEntity>::iterator entity)
+{
+    s_cache_bytes -= CachedEntityBytes(*entity);
+    s_player_entities.erase(entity);
+}
+
+std::vector<CachedPlayerEntity>::iterator FindPlayerEntityLocked(
+    const std::int32_t entity_id)
+{
+    return std::find_if(
+        s_player_entities.begin(), s_player_entities.end(),
+        [entity_id](const CachedPlayerEntity& entity) {
+            return entity.entity_id == entity_id;
+        });
+}
+
+void AppendPlayerListLifecycleLocked(const Frame& frame)
+{
+    while (s_player_list_lifecycle_frames.size() >=
+           kMaxPlayerListLifecycleFrames) {
+        s_cache_bytes -= s_player_list_lifecycle_frames.front().size();
+        s_player_list_lifecycle_frames.erase(
+            s_player_list_lifecycle_frames.begin());
+    }
+    if (!ReserveEssentialLocked(frame.size())) return;
+    s_player_list_lifecycle_frames.push_back(frame);
+    s_cache_bytes += frame.size();
+}
+
+void StorePlayerProfileLocked(
+    const std::array<std::uint8_t, 16>& uuid, const Frame& frame)
+{
+    auto profile = std::find_if(
+        s_player_profiles.begin(), s_player_profiles.end(),
+        [&uuid](const CachedPlayerProfile& item) {
+            return item.uuid == uuid;
+        });
+    const std::size_t previous =
+        profile == s_player_profiles.end() ? 0 : profile->frame.size();
+    if (frame.size() > previous &&
+        !ReserveEssentialLocked(frame.size() - previous)) {
+        return;
+    }
+    if (profile == s_player_profiles.end()) {
+        while (s_player_profiles.size() >= kMaxCachedPlayerProfiles) {
+            s_cache_bytes -= s_player_profiles.front().frame.size();
+            s_player_profiles.erase(s_player_profiles.begin());
+        }
+        s_player_profiles.push_back({uuid, frame});
+    } else {
+        s_cache_bytes -= profile->frame.size();
+        profile->frame = frame;
+    }
+    s_cache_bytes += frame.size();
+}
+
+void RemovePlayerProfilesLocked(const std::uint8_t* prefix,
+                                const std::size_t prefix_length,
+                                std::size_t offset)
+{
+    std::int32_t count = 0;
+    if (!ReadVarIntBuffer(prefix, prefix_length, &offset, &count) ||
+        count < 0 || count > 1024) {
+        return;
+    }
+    for (std::int32_t index = 0; index < count; ++index) {
+        if (prefix_length - offset < 16) return;
+        std::array<std::uint8_t, 16> uuid{};
+        std::memcpy(uuid.data(), prefix + offset, uuid.size());
+        offset += uuid.size();
+        const auto profile = std::find_if(
+            s_player_profiles.begin(), s_player_profiles.end(),
+            [&uuid](const CachedPlayerProfile& item) {
+                return item.uuid == uuid;
+            });
+        if (profile == s_player_profiles.end()) continue;
+        s_cache_bytes -= profile->frame.size();
+        s_player_profiles.erase(profile);
+    }
+}
+
+bool StorePlayerListLocked(const Frame& frame,
+                           const std::int32_t packet_id,
+                           const std::uint8_t* prefix,
+                           const std::size_t prefix_length)
+{
+    if (packet_id == kPlayClientboundPlayerRemove) {
+        std::size_t offset = 0;
+        std::int32_t parsed_id = -1;
+        if (ReadVarIntBuffer(prefix, prefix_length, &offset, &parsed_id) &&
+            parsed_id == packet_id) {
+            RemovePlayerProfilesLocked(prefix, prefix_length, offset);
+        }
+        AppendPlayerListLifecycleLocked(frame);
+        return true;
+    }
+    if (packet_id != kPlayClientboundPlayerInfo) return false;
+
+    std::size_t offset = 0;
+    std::int32_t parsed_id = -1;
+    if (!ReadVarIntBuffer(prefix, prefix_length, &offset, &parsed_id) ||
+        parsed_id != packet_id || offset >= prefix_length) {
+        return true;
+    }
+    const std::uint8_t actions = prefix[offset];
+    // Add-player frames are a lifecycle journal. Replaying every add/remove
+    // in order reconstructs the current tab list without needing to decode
+    // profile properties, signed chat sessions, or NBT display names.
+    if ((actions & 0x01U) != 0) {
+        ++offset;
+        std::int32_t count = 0;
+        if (ReadVarIntBuffer(prefix, prefix_length, &offset, &count) &&
+            count > 0 && prefix_length - offset >= 16) {
+            // Servers normally send one Add Player entry immediately before
+            // spawning that player. Keep the first entry indexed by UUID so
+            // heavy tab-list churn cannot evict the profile required by the
+            // vanilla client to render the corresponding entity.
+            std::array<std::uint8_t, 16> uuid{};
+            std::memcpy(uuid.data(), prefix + offset, uuid.size());
+            StorePlayerProfileLocked(uuid, frame);
+        }
+        AppendPlayerListLifecycleLocked(frame);
+        return true;
+    }
+
+    auto latest = std::find_if(
+        s_player_list_latest_frames.begin(),
+        s_player_list_latest_frames.end(),
+        [actions](const LatestFrame& item) {
+            return item.packet_id == actions;
+        });
+    const std::size_t previous =
+        latest == s_player_list_latest_frames.end()
+            ? 0 : latest->frame.size();
+    if (frame.size() > previous &&
+        !ReserveEssentialLocked(frame.size() - previous)) {
+        return true;
+    }
+    if (latest == s_player_list_latest_frames.end()) {
+        s_player_list_latest_frames.push_back(
+            {static_cast<std::int32_t>(actions), frame});
+    } else {
+        s_cache_bytes -= latest->frame.size();
+        latest->frame = frame;
+    }
+    s_cache_bytes += frame.size();
+    return true;
+}
+
+void AppendEntityStateLocked(CachedPlayerEntity* entity,
+                             const Frame& frame)
+{
+    if (entity == nullptr) return;
+    while (entity->state_frames.size() >= kMaxEntityStateFrames) {
+        s_cache_bytes -= entity->state_frames.front().size();
+        entity->state_frames.erase(entity->state_frames.begin());
+    }
+    if (!ReserveEssentialLocked(frame.size())) return;
+    entity->state_frames.push_back(frame);
+    s_cache_bytes += frame.size();
+}
+
+bool StorePlayerEntityLocked(const Frame& frame,
+                             const std::int32_t packet_id,
+                             const std::uint8_t* prefix,
+                             const std::size_t prefix_length)
+{
+    std::size_t offset = 0;
+    std::int32_t parsed_id = -1;
+    if (!ReadVarIntBuffer(prefix, prefix_length, &offset, &parsed_id) ||
+        parsed_id != packet_id) {
+        return false;
+    }
+
+    if (packet_id == kPlayClientboundAddEntity) {
+        std::int32_t entity_id = 0;
+        if (!ReadVarIntBuffer(prefix, prefix_length, &offset, &entity_id) ||
+            prefix_length - offset < 16) {
+            return false;
+        }
+        std::array<std::uint8_t, 16> uuid{};
+        std::memcpy(uuid.data(), prefix + offset, uuid.size());
+        offset += 16; // UUID
+        std::int32_t entity_type = 0;
+        if (!ReadVarIntBuffer(prefix, prefix_length, &offset, &entity_type) ||
+            entity_type != kPlayerEntityType ||
+            prefix_length - offset < 24) {
+            return false;
+        }
+
+        auto existing = FindPlayerEntityLocked(entity_id);
+        if (existing != s_player_entities.end())
+            ErasePlayerEntityLocked(existing);
+        while (s_player_entities.size() >= kMaxCachedPlayerEntities)
+            ErasePlayerEntityLocked(s_player_entities.begin());
+        const auto profile = std::find_if(
+            s_player_profiles.begin(), s_player_profiles.end(),
+            [&uuid](const CachedPlayerProfile& item) {
+                return item.uuid == uuid;
+            });
+        const std::size_t profile_bytes =
+            profile == s_player_profiles.end() ? 0 : profile->frame.size();
+        if (!ReserveEssentialLocked(frame.size() + profile_bytes))
+            return true;
+
+        CachedPlayerEntity entity{};
+        entity.entity_id = entity_id;
+        entity.x = ReadBigEndianDouble(prefix + offset);
+        entity.y = ReadBigEndianDouble(prefix + offset + 8);
+        entity.z = ReadBigEndianDouble(prefix + offset + 16);
+        entity.dx = 0.0;
+        entity.dy = 0.0;
+        entity.dz = 0.0;
+        entity.yaw = 0.0F;
+        entity.pitch = 0.0F;
+        entity.on_ground = true;
+        if (profile != s_player_profiles.end())
+            entity.player_info = profile->frame;
+        entity.spawn = frame;
+        s_player_entities.push_back(std::move(entity));
+        s_cache_bytes += frame.size() + profile_bytes;
+        return true;
+    }
+
+    if (packet_id == kPlayClientboundRemoveEntities) {
+        std::int32_t count = 0;
+        if (!ReadVarIntBuffer(prefix, prefix_length, &offset, &count) ||
+            count < 0 || count > 1024) {
+            return false;
+        }
+        bool removed_player = false;
+        for (std::int32_t i = 0; i < count; ++i) {
+            std::int32_t entity_id = 0;
+            if (!ReadVarIntBuffer(prefix, prefix_length, &offset,
+                                  &entity_id)) {
+                break;
+            }
+            const auto entity = FindPlayerEntityLocked(entity_id);
+            if (entity == s_player_entities.end()) continue;
+            ErasePlayerEntityLocked(entity);
+            removed_player = true;
+        }
+        return removed_player;
+    }
+
+    std::int32_t entity_id = 0;
+    if (!ReadVarIntBuffer(prefix, prefix_length, &offset, &entity_id))
+        return false;
+    auto found = FindPlayerEntityLocked(entity_id);
+    if (found == s_player_entities.end()) return false;
+    CachedPlayerEntity& entity = *found;
+
+    if (packet_id == kPlayClientboundEntityPositionSync) {
+        if (prefix_length - offset < 57) return true;
+        entity.x = ReadBigEndianDouble(prefix + offset);
+        entity.y = ReadBigEndianDouble(prefix + offset + 8);
+        entity.z = ReadBigEndianDouble(prefix + offset + 16);
+        entity.dx = ReadBigEndianDouble(prefix + offset + 24);
+        entity.dy = ReadBigEndianDouble(prefix + offset + 32);
+        entity.dz = ReadBigEndianDouble(prefix + offset + 40);
+        entity.yaw = ReadBigEndianFloat(prefix + offset + 48);
+        entity.pitch = ReadBigEndianFloat(prefix + offset + 52);
+        entity.on_ground = prefix[offset + 56] != 0;
+        return true;
+    }
+    if (packet_id == kPlayClientboundTeleportEntity) {
+        if (prefix_length - offset < 27) return true;
+        entity.x = ReadBigEndianDouble(prefix + offset);
+        entity.y = ReadBigEndianDouble(prefix + offset + 8);
+        entity.z = ReadBigEndianDouble(prefix + offset + 16);
+        entity.yaw = DecodeEntityAngle(prefix[offset + 24]);
+        entity.pitch = DecodeEntityAngle(prefix[offset + 25]);
+        entity.on_ground = prefix[offset + 26] != 0;
+        return true;
+    }
+    if (packet_id == kPlayClientboundMoveEntityPos ||
+        packet_id == kPlayClientboundMoveEntityPosRot) {
+        const std::size_t required =
+            packet_id == kPlayClientboundMoveEntityPosRot ? 9 : 7;
+        if (prefix_length - offset < required) return true;
+        entity.x += ReadBigEndianShort(prefix + offset) / 4096.0;
+        entity.y += ReadBigEndianShort(prefix + offset + 2) / 4096.0;
+        entity.z += ReadBigEndianShort(prefix + offset + 4) / 4096.0;
+        if (packet_id == kPlayClientboundMoveEntityPosRot) {
+            entity.yaw = DecodeEntityAngle(prefix[offset + 6]);
+            entity.pitch = DecodeEntityAngle(prefix[offset + 7]);
+            entity.on_ground = prefix[offset + 8] != 0;
+        } else {
+            entity.on_ground = prefix[offset + 6] != 0;
+        }
+        return true;
+    }
+    if (packet_id == kPlayClientboundMoveEntityRot) {
+        if (prefix_length - offset < 3) return true;
+        entity.yaw = DecodeEntityAngle(prefix[offset]);
+        entity.pitch = DecodeEntityAngle(prefix[offset + 1]);
+        entity.on_ground = prefix[offset + 2] != 0;
+        return true;
+    }
+    if (packet_id == kPlayClientboundRotateHead) {
+        AppendEntityStateLocked(&entity, frame);
+        return true;
+    }
+    if (packet_id == kPlayClientboundEntityMetadata ||
+        packet_id == kPlayClientboundEntityVelocity ||
+        packet_id == kPlayClientboundEntityEquipment ||
+        packet_id == kPlayClientboundEntityAttributes) {
+        AppendEntityStateLocked(&entity, frame);
+        return true;
+    }
+    return false;
 }
 
 void StoreConfigurationLocked(const Frame& frame,
@@ -580,6 +998,11 @@ void StorePlayLocked(const Frame& frame, const std::int32_t packet_id,
         s_upstream_play = true;
         s_bootstrap_open = true;
     }
+
+    if (StorePlayerListLocked(frame, packet_id, prefix, prefix_length))
+        return;
+    if (StorePlayerEntityLocked(frame, packet_id, prefix, prefix_length))
+        return;
 
     if (packet_id == kPlayClientboundChunk) {
         s_bootstrap_open = false;
@@ -953,6 +1376,9 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
     std::int32_t view_distance = -1;
     std::vector<std::pair<std::int32_t, std::int32_t>> chunk_keys;
     std::vector<std::int32_t> latest_packet_ids;
+    std::size_t player_list_lifecycle_count = 0;
+    std::vector<std::int32_t> player_list_latest_actions;
+    std::vector<std::int32_t> player_entity_ids;
     mc::MinecraftConnection::PlayerPose takeover_pose{};
     {
         Lock lock;
@@ -979,6 +1405,15 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
         latest_packet_ids.reserve(s_latest_frames.size());
         for (const LatestFrame& latest : s_latest_frames)
             latest_packet_ids.push_back(latest.packet_id);
+        player_list_lifecycle_count =
+            s_player_list_lifecycle_frames.size();
+        player_list_latest_actions.reserve(
+            s_player_list_latest_frames.size());
+        for (const LatestFrame& latest : s_player_list_latest_frames)
+            player_list_latest_actions.push_back(latest.packet_id);
+        player_entity_ids.reserve(s_player_entities.size());
+        for (const CachedPlayerEntity& entity : s_player_entities)
+            player_entity_ids.push_back(entity.entity_id);
     }
 
     for (std::size_t index = 0; index < bootstrap_count; ++index) {
@@ -991,6 +1426,41 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
         }
         if (!SendRawFrame(fd, frame)) return false;
         YieldDuringReplay(index + 1);
+    }
+
+    std::size_t player_list_frames_sent = 0;
+    for (std::size_t index = 0;
+         index < player_list_lifecycle_count; ++index) {
+        Frame frame;
+        {
+            Lock lock;
+            if (fd != s_client_fd ||
+                index >= s_player_list_lifecycle_frames.size()) {
+                return false;
+            }
+            frame = s_player_list_lifecycle_frames[index];
+        }
+        if (!SendRawFrame(fd, frame)) return false;
+        ++player_list_frames_sent;
+        YieldDuringReplay(bootstrap_count + player_list_frames_sent);
+    }
+    for (const std::int32_t actions : player_list_latest_actions) {
+        Frame frame;
+        {
+            Lock lock;
+            if (fd != s_client_fd) return false;
+            const auto latest = std::find_if(
+                s_player_list_latest_frames.begin(),
+                s_player_list_latest_frames.end(),
+                [actions](const LatestFrame& item) {
+                    return item.packet_id == actions;
+                });
+            if (latest == s_player_list_latest_frames.end()) continue;
+            frame = latest->frame;
+        }
+        if (!SendRawFrame(fd, frame)) return false;
+        ++player_list_frames_sent;
+        YieldDuringReplay(bootstrap_count + player_list_frames_sent);
     }
 
     // Build the downstream-only teleport from the authoritative live pose
@@ -1014,6 +1484,10 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
     for (std::size_t latest_index = 0;
          latest_index < latest_packet_ids.size(); ++latest_index) {
         const std::int32_t packet_id = latest_packet_ids[latest_index];
+        // The upstream may advertise its server-side maximum (for example
+        // 128), but this proxy can replay exactly a 9x9 snapshot. Never make
+        // the fresh downstream expect chunks that are outside that snapshot.
+        if (packet_id == kPlayClientboundSetChunkCacheRadius) continue;
         Frame frame;
         {
             Lock lock;
@@ -1028,6 +1502,13 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
         }
         if (!SendRawFrame(fd, frame)) return false;
         YieldDuringReplay(bootstrap_count + latest_index + 1);
+    }
+
+    Frame downstream_view_distance;
+    mc::AppendVarInt(downstream_view_distance, kDownstreamViewDistance);
+    if (!SendPacket(fd, threshold, kPlayClientboundSetChunkCacheRadius,
+                    downstream_view_distance)) {
+        return false;
     }
 
     std::size_t chunks_sent = 0;
@@ -1058,6 +1539,47 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
             return false;
         }
     }
+
+    std::size_t player_entities_sent = 0;
+    for (const std::int32_t entity_id : player_entity_ids) {
+        CachedPlayerEntity entity{};
+        {
+            Lock lock;
+            if (fd != s_client_fd) return false;
+            const auto found = FindPlayerEntityLocked(entity_id);
+            if (found == s_player_entities.end()) continue;
+            entity = *found;
+        }
+        if (!entity.player_info.empty() &&
+            !SendRawFrame(fd, entity.player_info)) {
+            return false;
+        }
+        if (!SendRawFrame(fd, entity.spawn)) return false;
+
+        // Collapse every relative move since Add Entity into one absolute
+        // synchronization packet at the entity's authoritative live pose.
+        Frame sync;
+        mc::AppendVarInt(sync, entity.entity_id);
+        mc::AppendDouble(sync, entity.x);
+        mc::AppendDouble(sync, entity.y);
+        mc::AppendDouble(sync, entity.z);
+        mc::AppendDouble(sync, entity.dx);
+        mc::AppendDouble(sync, entity.dy);
+        mc::AppendDouble(sync, entity.dz);
+        mc::AppendFloat(sync, entity.yaw);
+        mc::AppendFloat(sync, entity.pitch);
+        sync.push_back(entity.on_ground ? 1U : 0U);
+        if (!SendPacket(fd, threshold,
+                        kPlayClientboundEntityPositionSync, sync)) {
+            return false;
+        }
+        for (const Frame& state : entity.state_frames) {
+            if (!SendRawFrame(fd, state)) return false;
+        }
+        ++player_entities_sent;
+        YieldDuringReplay(chunks_sent + player_entities_sent);
+    }
+
     if (!SendPacket(fd, threshold, kPlayClientboundPosition, position))
         return false;
     {
@@ -1066,12 +1588,17 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
         s_replaying = false;
     }
     ESP_LOGI(TAG,
-             "replayed %u config, %u bootstrap and %u chunks centered at "
-             "(%" PRId32 ",%" PRId32 "), distance %" PRId32 ", to %s",
+             "replayed %u config, %u bootstrap, %u player-list, %u chunks "
+             "and %u player entities centered at (%" PRId32 ",%" PRId32
+             "), upstream distance %" PRId32
+             ", downstream distance %" PRId32 ", to %s",
              static_cast<unsigned>(configuration_count),
              static_cast<unsigned>(bootstrap_count),
-             static_cast<unsigned>(chunks_sent), view_center_x, view_center_z,
-             view_distance, s_client_username);
+             static_cast<unsigned>(player_list_frames_sent),
+             static_cast<unsigned>(chunks_sent),
+             static_cast<unsigned>(player_entities_sent),
+             view_center_x, view_center_z, view_distance,
+             kDownstreamViewDistance, s_client_username);
     return true;
 }
 
@@ -1503,7 +2030,7 @@ void OnUpstreamFrame(mc::MinecraftConnection* connection,
 {
 #ifdef CONFIG_MC_TAKEOVER_ENABLE
     try {
-        std::uint8_t prefix[32] = {};
+        std::uint8_t prefix[kPeekPrefixCapacity] = {};
         std::size_t prefix_length = 0;
         std::int32_t packet_id = -1;
         if (!PeekPacket(frame, compression_threshold, &packet_id, prefix,
@@ -1526,7 +2053,8 @@ void OnUpstreamFrame(mc::MinecraftConnection* connection,
             if (s_client_fd >= 0 && s_client_in_play && !s_replaying &&
                 phase == mc::ProtocolPhase::Play &&
                 packet_id != kPlayClientboundKeepAlive &&
-                packet_id != kPlayClientboundPing) {
+                packet_id != kPlayClientboundPing &&
+                packet_id != kPlayClientboundSetChunkCacheRadius) {
                 client_fd = s_client_fd;
                 generation = s_session_generation;
             }
@@ -1650,6 +2178,11 @@ Status GetStatus()
     status.config_frames = s_configuration_frames.size();
     status.bootstrap_frames = s_bootstrap_frames.size();
     status.chunks = s_chunks.size();
+    status.player_list_frames =
+        s_player_list_lifecycle_frames.size() +
+        s_player_list_latest_frames.size() +
+        s_player_profiles.size();
+    status.player_entities = s_player_entities.size();
 #endif
     return status;
 }

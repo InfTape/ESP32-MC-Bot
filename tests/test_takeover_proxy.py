@@ -60,6 +60,7 @@ class TakeoverProxyTest(unittest.TestCase):
             r'int "最多缓存区块数"\s+default 81',
         )
         self.assertIn("CONFIG_MC_TAKEOVER_MAX_CHUNKS=81", SDK_DEFAULTS)
+        self.assertIn("kDownstreamViewDistance = 4", PROXY)
 
     def test_chunk_replay_uses_latest_center_and_teleports_last(self) -> None:
         self.assertIn("kPlayClientboundUnloadChunk = 37", PROXY)
@@ -76,8 +77,61 @@ class TakeoverProxyTest(unittest.TestCase):
         self.assertNotIn("position = s_latest_position", replay)
         self.assertLess(replay.index("latest_packet_ids.size()"),
                         replay.index("kPlayClientboundChunkBatchStart"))
+        self.assertIn(
+            "packet_id == kPlayClientboundSetChunkCacheRadius",
+            replay,
+        )
+        synthesized_radius = replay.index(
+            "mc::AppendVarInt(downstream_view_distance,"
+        )
+        self.assertLess(
+            synthesized_radius,
+            replay.index("kPlayClientboundChunkBatchStart"),
+        )
         self.assertGreater(replay.rindex("kPlayClientboundPosition"),
                            replay.index("kPlayClientboundChunkBatchFinished"))
+
+    def test_player_list_and_entities_are_cached_and_replayed(self) -> None:
+        for constant in (
+            "kPlayClientboundAddEntity = 1",
+            "kPlayClientboundEntityPositionSync = 35",
+            "kPlayClientboundPlayerRemove = 67",
+            "kPlayClientboundPlayerInfo = 68",
+            "kPlayClientboundRemoveEntities = 75",
+            "kPlayClientboundEntityMetadata = 97",
+            "kPlayClientboundEntityEquipment = 100",
+            "kPlayClientboundTeleportEntity = 123",
+            "kPlayerEntityType = 155",
+        ):
+            self.assertIn(constant, PROXY)
+        self.assertIn("kMaxCachedPlayerEntities = 128", PROXY)
+        self.assertIn("kMaxCachedPlayerProfiles = 128", PROXY)
+        self.assertIn("kMaxEntityStateFrames = 64", PROXY)
+        self.assertIn("ReserveEssentialLocked(frame.size())", PROXY)
+        self.assertIn("StorePlayerProfileLocked(uuid, frame)", PROXY)
+
+        store = PROXY[
+            PROXY.index("void StorePlayLocked") :
+            PROXY.index("bool SendAll")
+        ]
+        self.assertLess(store.index("StorePlayerListLocked"),
+                        store.index("kPlayClientboundChunk"))
+        self.assertLess(store.index("StorePlayerEntityLocked"),
+                        store.index("kPlayClientboundChunk"))
+
+        replay = PROXY[
+            PROXY.index("bool ReplayPlay") :
+            PROXY.index("bool FilterAutomaticServerbound")
+        ]
+        self.assertLess(replay.index("s_player_list_lifecycle_frames"),
+                        replay.index("kPlayClientboundChunkBatchStart"))
+        self.assertGreater(replay.index("entity.spawn"),
+                           replay.index("kPlayClientboundChunkBatchFinished"))
+        self.assertLess(replay.index("entity.spawn"),
+                        replay.rindex("kPlayClientboundPosition"))
+        self.assertLess(replay.index("entity.player_info"),
+                        replay.index("entity.spawn"))
+        self.assertIn("kPlayClientboundEntityPositionSync, sync", replay)
 
     def test_backend_switch_discards_stale_replay_state(self) -> None:
         self.assertIn("kPlayClientboundStartConfiguration = 116", PROXY)
@@ -174,6 +228,10 @@ class TakeoverProxyTest(unittest.TestCase):
         ]
         self.assertIn("EnqueueClientboundFrame", upstream)
         self.assertNotIn("SendRawFrame(", upstream)
+        self.assertIn(
+            "packet_id != kPlayClientboundSetChunkCacheRadius",
+            upstream,
+        )
         self.assertIn("kOutboundQueueDepth = 512", PROXY)
         self.assertIn(
             "kOutboundQueueByteLimit = 4 * 1024 * 1024",
@@ -211,7 +269,8 @@ class TakeoverProxyTest(unittest.TestCase):
         for field in (
             "session_connected", "stage", "peer",
             "last_error_stage", "last_error", "has_view_center",
-            "view_center", "view_distance",
+            "view_center", "view_distance", "player_list_frames",
+            "player_entities",
         ):
             self.assertIn(f'\\"{field}\\"', HTTP)
         self.assertIn('id="takeStage"', PAGE)

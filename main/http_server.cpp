@@ -309,7 +309,8 @@ static esp_err_t takeover_get(httpd_req_t* req)
         "\"has_view_center\":%s,\"view_center\":[%ld,%ld],"
         "\"view_distance\":%ld,"
         "\"cache_bytes\":%u,\"config_frames\":%u,"
-        "\"bootstrap_frames\":%u,\"chunks\":%u}",
+        "\"bootstrap_frames\":%u,\"chunks\":%u,"
+        "\"player_list_frames\":%u,\"player_entities\":%u}",
         st.enabled ? "true" : "false",
         st.listening ? "true" : "false",
         CONFIG_MC_TAKEOVER_PORT,
@@ -329,7 +330,9 @@ static esp_err_t takeover_get(httpd_req_t* req)
         static_cast<unsigned>(st.cache_bytes),
         static_cast<unsigned>(st.config_frames),
         static_cast<unsigned>(st.bootstrap_frames),
-        static_cast<unsigned>(st.chunks));
+        static_cast<unsigned>(st.chunks),
+        static_cast<unsigned>(st.player_list_frames),
+        static_cast<unsigned>(st.player_entities));
     return send_json(req, "200 OK", json);
 }
 
