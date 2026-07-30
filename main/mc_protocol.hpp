@@ -8,6 +8,7 @@
 //   - g_running 作为 const volatile bool& 参数传入，由调用方控制生命周期
 //   - 帧大小上限由 Kconfig CONFIG_MC_MAX_FRAME_LENGTH 决定
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -37,6 +38,7 @@ void AppendString(Bytes& output, const std::string& value);
 void AppendInt16(Bytes& output, std::uint16_t value);
 void AppendInt32(Bytes& output, std::int32_t value);
 void AppendFloat(Bytes& output, float value);
+void AppendDouble(Bytes& output, double value);
 
 // ── 解码工具函数 ──────────────────────────────────────────────────────────────
 
@@ -133,7 +135,7 @@ public:
     };
     AttackOutcome AttackNearest();
 
-    /// 当前追踪的实体数量（视距 2 范围内服务器同步的实体）
+    /// 当前追踪的实体数量（视距 4 范围内服务器同步的实体）
     std::size_t EntityCount() const;
 
     // ── 背包 ─────────────────────────────────────────────────────────────────
@@ -188,8 +190,26 @@ public:
     bool ReadyForChat() const;
 
     /// 将真人客户端的服务端方向数据包写入现有上游会话。
-    /// 接管代理会过滤 KeepAlive/传送确认等由固件自行处理的包。
+    /// 仅 AcquireTakeoverControl 成功后允许写入；真人移动同时更新权威姿态。
     void ForwardTakeoverPacket(std::int32_t packet_id, const Bytes& payload);
+
+    struct PlayerPose {
+        double x, y, z;
+        float yaw, pitch;
+        bool on_ground;
+    };
+
+    /// 在发送互斥锁内停止 Bot 业务写入并取得同一时刻的权威姿态。
+    /// 协议自动包（KeepAlive，以及真人确认接管前的服务端传送）仍由固件处理。
+    bool AcquireTakeoverControl(PlayerPose* pose);
+
+    /// 发送中立输入并把唯一上游写者交还给 Bot。
+    void ReleaseTakeoverControl() noexcept;
+
+    bool TakeoverControlActive() const
+    {
+        return takeover_control_active_.load(std::memory_order_acquire);
+    }
 
     /// 首个 Synchronize Player Position 解析成功后为 true（移动的前提）
     bool HasPosition() const { return has_position_; }
@@ -233,8 +253,10 @@ private:
     // 自身跟踪状态（读写均在 send_mutex_ 内：mc_afk 任务传送纠偏 vs 移动任务步进）
     double        x_ = 0.0, y_ = 0.0, z_ = 0.0;
     float         yaw_ = 0.0F, pitch_ = 0.0F;
+    bool          on_ground_ = true;
     std::uint8_t  last_player_input_flags_ = 0;
     std::int32_t  sequence_ = 0;   // 方块交互包的 sequence 计数器
+    std::atomic_bool takeover_control_active_{false};
 
     // 实体追踪（send_mutex_ 内读写）。living = 出现过朝向证据 = 可攻击
     struct TrackedEntity {

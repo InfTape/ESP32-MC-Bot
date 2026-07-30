@@ -122,10 +122,10 @@ menu "Minecraft AFK 配置"
 
         config MC_TAKEOVER_MAX_CHUNKS
             int "最多缓存区块数"
-            default 25
-            range 1 49
+            default 81
+            range 1 81
             help
-                当前 bot 视距为 2，最多约 25 个区块。超出时淘汰最早缓存。
+                当前 bot 视距为 4，最多约 81 个区块。超出时优先淘汰离视野中心最远的缓存。
 
     endif # MC_TAKEOVER_ENABLE
 

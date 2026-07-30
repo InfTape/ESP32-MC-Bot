@@ -46,9 +46,22 @@ class TakeoverProxyTest(unittest.TestCase):
         self.assertIn("ChunkDistanceLocked", PROXY)
         self.assertIn("kBootstrapLimit", PROXY)
         self.assertIn("range 524288 5242880", KCONFIG)
-        self.assertIn("range 1 49", KCONFIG)
+        self.assertIn("range 1 81", KCONFIG)
 
-    def test_chunk_replay_uses_latest_center_before_chunk_batch(self) -> None:
+    def test_view_distance_four_matches_nine_by_nine_cache(self) -> None:
+        identity = PROTOCOL[
+            PROTOCOL.index("void MinecraftConnection::SendConfigurationIdentity()") :
+            PROTOCOL.index("void MinecraftConnection::SendChatCommand")
+        ]
+        self.assertIn("info.push_back(4)", identity)
+        self.assertRegex(
+            KCONFIG,
+            r"config MC_TAKEOVER_MAX_CHUNKS\s+"
+            r'int "最多缓存区块数"\s+default 81',
+        )
+        self.assertIn("CONFIG_MC_TAKEOVER_MAX_CHUNKS=81", SDK_DEFAULTS)
+
+    def test_chunk_replay_uses_latest_center_and_teleports_last(self) -> None:
         self.assertIn("kPlayClientboundUnloadChunk = 37", PROXY)
         self.assertIn("kPlayClientboundSetChunkCacheCenter = 92", PROXY)
         self.assertIn("kPlayClientboundSetChunkCacheRadius = 93", PROXY)
@@ -57,10 +70,14 @@ class TakeoverProxyTest(unittest.TestCase):
             PROXY.index("bool ReplayPlay") :
             PROXY.index("bool FilterAutomaticServerbound")
         ]
-        self.assertLess(replay.index("position = s_latest_position"),
-                        replay.index("kPlayClientboundChunkBatchStart"))
+        self.assertIn("AcquireTakeoverControl(&takeover_pose)", replay)
+        self.assertIn("kLocalTakeoverTeleportId", replay)
+        self.assertIn("takeover_pose.x", replay)
+        self.assertNotIn("position = s_latest_position", replay)
         self.assertLess(replay.index("latest_packet_ids.size()"),
                         replay.index("kPlayClientboundChunkBatchStart"))
+        self.assertGreater(replay.rindex("kPlayClientboundPosition"),
+                           replay.index("kPlayClientboundChunkBatchFinished"))
 
     def test_backend_switch_discards_stale_replay_state(self) -> None:
         self.assertIn("kPlayClientboundStartConfiguration = 116", PROXY)
@@ -74,22 +91,81 @@ class TakeoverProxyTest(unittest.TestCase):
     def test_bot_and_client_do_not_duplicate_automatic_packets(self) -> None:
         self.assertIn("FilterAutomaticServerbound", PROXY)
         for packet in (
-            "kPlayServerboundAcceptTeleport",
             "kPlayServerboundChunkBatchAck",
             "kPlayServerboundKeepAlive",
             "kPlayServerboundPlayerLoaded",
             "kPlayServerboundPong",
         ):
             self.assertIn(packet, PROXY)
-        self.assertIn("!takeover_proxy::Controls(this)", PROTOCOL)
+        self.assertIn("takeover_control_active_.load", PROTOCOL)
+        self.assertIn("ClientConfirmsTeleport(this)", PROTOCOL)
+        self.assertNotIn(
+            "packet_id == kPlayServerboundAcceptTeleport ||",
+            PROXY[PROXY.index("bool FilterAutomaticServerbound") :
+                  PROXY.index("void ReleaseClient")],
+        )
+
+    def test_only_local_teleport_confirmation_is_consumed(self) -> None:
+        play = PROXY[
+            PROXY.index("SetStage(fd, SessionStage::Play)") :
+            PROXY.index("void ConfigureClientSocket")
+        ]
+        self.assertIn("teleport_id == kLocalTakeoverTeleportId", play)
+        self.assertIn("ForwardTakeoverPacket(packet_id, payload)", play)
+
+    def test_takeover_waits_until_the_client_loaded_the_world(self) -> None:
+        play = PROXY[
+            PROXY.index("SetStage(fd, SessionStage::Play)") :
+            PROXY.index("void ConfigureClientSocket")
+        ]
+        self.assertIn("bool movement_armed = false", play)
+        self.assertIn(
+            "packet_id == kPlayServerboundPlayerLoaded",
+            play,
+        )
+        self.assertIn("movement armed after client world load", play)
+        self.assertIn(
+            "packet_id != kPlayServerboundAcceptTeleport",
+            play,
+        )
+        self.assertLess(
+            play.index("movement_armed = true"),
+            play.index("ForwardTakeoverPacket(packet_id, payload)"),
+        )
+
+    def test_live_world_frames_use_a_bounded_sender_queue(self) -> None:
+        upstream = PROXY[
+            PROXY.index("void OnUpstreamFrame") :
+            PROXY.index("bool ClientConfirmsTeleport")
+        ]
+        self.assertIn("EnqueueClientboundFrame", upstream)
+        self.assertNotIn("SendRawFrame(", upstream)
+        self.assertIn("kOutboundQueueDepth", PROXY)
+        self.assertIn("kOutboundQueueByteLimit", PROXY)
+        self.assertIn("ClientboundSenderTask", PROXY)
+        self.assertIn('"mc_takeover_tx"', PROXY)
+
+    def test_player_position_requires_the_exact_774_layout(self) -> None:
+        position = PROTOCOL[
+            PROTOCOL.index(
+                "if (pid == PacketId::PlayClientbound::PlayerPosition)"
+            ) :
+            PROTOCOL.index("if (pid == PacketId::PlayClientbound::Login)")
+        ]
+        self.assertIn("pkt.size() - off != 60", position)
+        self.assertIn("malformed PlayerPosition payload", position)
 
     def test_disconnect_restores_bot_control(self) -> None:
         release = PROXY[
             PROXY.index("void ReleaseClient") : PROXY.index("bool HandleLogin")
         ]
-        self.assertIn("s_controlled_connection = nullptr", release)
-        self.assertIn("kPlayServerboundPlayerInput", release)
-        self.assertIn("kPlayServerboundTickEnd", release)
+        self.assertIn("s_controlled_connection.store(nullptr", release)
+        self.assertIn("ReleaseTakeoverControl()", release)
+        protocol_release = PROTOCOL[
+            PROTOCOL.index("void MinecraftConnection::ReleaseTakeoverControl") :
+            PROTOCOL.index("void MinecraftConnection::ForwardTakeoverPacket")
+        ]
+        self.assertNotIn("PlayServerbound::ClientTickEnd", protocol_release)
 
     def test_web_status_and_disconnect_controls_are_exposed(self) -> None:
         self.assertIn('{ .uri = "/takeover"', HTTP)

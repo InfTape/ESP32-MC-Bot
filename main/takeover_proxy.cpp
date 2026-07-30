@@ -1,11 +1,13 @@
 #include "takeover_proxy.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -19,6 +21,7 @@
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mc_protocol.hpp"
@@ -61,12 +64,14 @@ constexpr std::int32_t kPlayClientboundStartConfiguration = 116;
 
 constexpr std::int32_t kPlayServerboundAcceptTeleport = 0;
 constexpr std::int32_t kPlayServerboundChunkBatchAck = 10;
-constexpr std::int32_t kPlayServerboundTickEnd = 12;
 constexpr std::int32_t kPlayServerboundConfigurationAck = 15;
 constexpr std::int32_t kPlayServerboundKeepAlive = 27;
 constexpr std::int32_t kPlayServerboundPlayerLoaded = 43;
 constexpr std::int32_t kPlayServerboundPong = 44;
-constexpr std::int32_t kPlayServerboundPlayerInput = 42;
+// This teleport exists only between the ESP32 proxy and the downstream client.
+// It is intentionally far outside a normal upstream session's short-lived
+// sequence and is never forwarded to the real server.
+constexpr std::int32_t kLocalTakeoverTeleportId = 0x3fffffff;
 
 constexpr std::size_t kBootstrapLimit = 512 * 1024;
 constexpr std::size_t kMaxServerboundPacket = 256 * 1024;
@@ -78,7 +83,9 @@ constexpr int kStatusPingTimeoutMs = 750;
 constexpr int kLoginTimeoutMs = 10000;
 constexpr int kConfigurationTimeoutMs = 15000;
 constexpr int kPlayTimeoutMs = 30000;
-
+constexpr std::size_t kOutboundQueueDepth = 8;
+constexpr std::size_t kOutboundQueueByteLimit = 2 * 1024 * 1024;
+constexpr int kOutboundQueueWaitMs = 250;
 enum class SessionStage : std::uint8_t {
     Idle,
     Handshake,
@@ -103,7 +110,15 @@ struct LatestFrame {
     Frame frame;
 };
 
+struct OutboundFrame {
+    int fd = -1;
+    std::uint32_t generation = 0;
+    Frame frame;
+};
+
 SemaphoreHandle_t s_mutex = nullptr;
+SemaphoreHandle_t s_send_mutex = nullptr;
+QueueHandle_t s_outbound_queue = nullptr;
 int s_listener_fd = -1;
 int s_client_fd = -1;
 bool s_listening = false;
@@ -116,7 +131,11 @@ bool s_login_session = false;
 bool s_disconnect_requested = false;
 bool s_client_in_play = false;
 bool s_replaying = false;
-bool s_control_active = false;
+std::atomic_bool s_control_active{false};
+std::atomic_size_t s_outbound_queue_bytes{0};
+std::uint32_t s_session_generation = 0;
+std::atomic_int s_active_client_fd{-1};
+std::atomic_uint32_t s_active_session_generation{0};
 std::int32_t s_compression_threshold = -1;
 std::int32_t s_view_center_x = 0;
 std::int32_t s_view_center_z = 0;
@@ -130,7 +149,7 @@ char s_last_error_stage[24] = {};
 char s_last_error[160] = {};
 SessionStage s_session_stage = SessionStage::Idle;
 mc::MinecraftConnection* s_upstream = nullptr;
-mc::MinecraftConnection* volatile s_controlled_connection = nullptr;
+std::atomic<mc::MinecraftConnection*> s_controlled_connection{nullptr};
 std::vector<Frame> s_configuration_frames;
 std::vector<Frame> s_bootstrap_frames;
 std::vector<CachedChunk> s_chunks;
@@ -201,10 +220,24 @@ void SetFailure(const int fd, const char* reason)
              s_last_error_stage, s_last_error);
 }
 
+void FailClientboundSession(const int fd, const std::uint32_t generation,
+                            const char* reason)
+{
+    Lock lock;
+    if (s_client_fd != fd || s_session_generation != generation) return;
+    SetFailure(fd, reason);
+    shutdown(fd, SHUT_RDWR);
+}
+
 void BeginSession(const int fd, const char* address)
 {
     Lock lock;
+    ++s_session_generation;
+    if (s_session_generation == 0) ++s_session_generation;
     s_client_fd = fd;
+    s_active_session_generation.store(s_session_generation,
+                                      std::memory_order_release);
+    s_active_client_fd.store(fd, std::memory_order_release);
     s_login_session = false;
     s_disconnect_requested = false;
     s_session_stage = SessionStage::Handshake;
@@ -591,12 +624,105 @@ bool SendAll(const int fd, const std::uint8_t* data, const std::size_t length)
     return true;
 }
 
-bool SendRawFrame(const int fd, const Frame& frame)
+bool SendRawFrameUnlocked(const int fd, const Frame& frame)
 {
     Frame length;
     mc::AppendVarInt(length, static_cast<std::int32_t>(frame.size()));
     return SendAll(fd, length.data(), length.size()) &&
            SendAll(fd, frame.data(), frame.size());
+}
+
+bool SendRawFrame(const int fd, const Frame& frame)
+{
+    xSemaphoreTake(s_send_mutex, portMAX_DELAY);
+    const bool sent = SendRawFrameUnlocked(fd, frame);
+    xSemaphoreGive(s_send_mutex);
+    return sent;
+}
+
+bool ReserveOutboundBytes(const std::size_t bytes)
+{
+    std::size_t current =
+        s_outbound_queue_bytes.load(std::memory_order_relaxed);
+    for (;;) {
+        if (bytes > kOutboundQueueByteLimit - std::min(
+                        current, kOutboundQueueByteLimit)) {
+            return false;
+        }
+        if (s_outbound_queue_bytes.compare_exchange_weak(
+                current, current + bytes, std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
+void ReleaseOutboundBytes(const std::size_t bytes)
+{
+    s_outbound_queue_bytes.fetch_sub(bytes, std::memory_order_acq_rel);
+}
+
+bool EnqueueClientboundFrame(const int fd, const std::uint32_t generation,
+                             const Frame& frame)
+{
+    if (!ReserveOutboundBytes(frame.size())) return false;
+
+    OutboundFrame* item = new (std::nothrow) OutboundFrame;
+    if (item == nullptr) {
+        ReleaseOutboundBytes(frame.size());
+        return false;
+    }
+    item->fd = fd;
+    item->generation = generation;
+    try {
+        item->frame = frame;
+    } catch (...) {
+        delete item;
+        ReleaseOutboundBytes(frame.size());
+        return false;
+    }
+
+    if (xQueueSend(s_outbound_queue, &item,
+                   pdMS_TO_TICKS(kOutboundQueueWaitMs)) != pdPASS) {
+        const std::size_t bytes = item->frame.size();
+        delete item;
+        ReleaseOutboundBytes(bytes);
+        return false;
+    }
+    return true;
+}
+
+void ClientboundSenderTask(void*)
+{
+    for (;;) {
+        OutboundFrame* item = nullptr;
+        if (xQueueReceive(s_outbound_queue, &item, portMAX_DELAY) != pdPASS ||
+            item == nullptr) {
+            continue;
+        }
+
+        bool sent = true;
+        xSemaphoreTake(s_send_mutex, portMAX_DELAY);
+        const bool current =
+            s_active_client_fd.load(std::memory_order_acquire) == item->fd &&
+            s_active_session_generation.load(std::memory_order_acquire) ==
+                item->generation;
+        if (current)
+            sent = SendRawFrameUnlocked(item->fd, item->frame);
+        xSemaphoreGive(s_send_mutex);
+
+        const int fd = item->fd;
+        const std::uint32_t generation = item->generation;
+        const std::size_t bytes = item->frame.size();
+        delete item;
+        ReleaseOutboundBytes(bytes);
+
+        if (current && !sent) {
+            FailClientboundSession(
+                fd, generation,
+                "failed to forward a clientbound play packet");
+        }
+    }
 }
 
 bool SendPacket(const int fd, const std::int32_t threshold,
@@ -809,6 +935,7 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
     std::int32_t view_distance = -1;
     std::vector<std::pair<std::int32_t, std::int32_t>> chunk_keys;
     std::vector<std::int32_t> latest_packet_ids;
+    mc::MinecraftConnection::PlayerPose takeover_pose{};
     {
         Lock lock;
         if (fd != s_client_fd || threshold != s_compression_threshold ||
@@ -817,8 +944,12 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
         }
         s_replaying = true;
         s_client_in_play = true;
-        s_control_active = false;
-        s_controlled_connection = s_upstream;
+        s_control_active.store(false, std::memory_order_release);
+        if (!s_upstream->AcquireTakeoverControl(&takeover_pose)) {
+            s_replaying = false;
+            return false;
+        }
+        s_controlled_connection.store(s_upstream, std::memory_order_release);
         configuration_count = s_configuration_frames.size();
         bootstrap_count = s_bootstrap_frames.size();
         view_center_x = s_view_center_x;
@@ -844,16 +975,23 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
         YieldDuringReplay(index + 1);
     }
 
-    // Preserve the vanilla dependency order. The client must know its current
-    // teleport position and chunk-cache center before it can retain/render the
-    // absolute chunk packets that follow.
+    // Build the downstream-only teleport from the authoritative live pose
+    // captured while atomically pausing the bot writer. It is deliberately
+    // sent after cached chunks below: the teleport confirmation is the gate
+    // that enables upstream movement forwarding. Sending it before a slow
+    // replay lets the vanilla client accumulate several ticks in the socket
+    // receive buffer, which are then forwarded as a Grim-visible timer burst.
     Frame position;
-    {
-        Lock lock;
-        if (fd != s_client_fd || s_latest_position.empty()) return false;
-        position = s_latest_position;
-    }
-    if (!SendRawFrame(fd, position)) return false;
+    mc::AppendVarInt(position, kLocalTakeoverTeleportId);
+    mc::AppendDouble(position, takeover_pose.x);
+    mc::AppendDouble(position, takeover_pose.y);
+    mc::AppendDouble(position, takeover_pose.z);
+    mc::AppendDouble(position, 0.0); // velocity x
+    mc::AppendDouble(position, 0.0); // velocity y
+    mc::AppendDouble(position, 0.0); // velocity z
+    mc::AppendFloat(position, takeover_pose.yaw);
+    mc::AppendFloat(position, takeover_pose.pitch);
+    mc::AppendInt32(position, 0);    // absolute position/rotation
 
     for (std::size_t latest_index = 0;
          latest_index < latest_packet_ids.size(); ++latest_index) {
@@ -902,6 +1040,8 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
             return false;
         }
     }
+    if (!SendPacket(fd, threshold, kPlayClientboundPosition, position))
+        return false;
     {
         Lock lock;
         if (fd != s_client_fd) return false;
@@ -919,8 +1059,7 @@ bool ReplayPlay(const int fd, const std::int32_t threshold)
 
 bool FilterAutomaticServerbound(const std::int32_t packet_id)
 {
-    return packet_id == kPlayServerboundAcceptTeleport ||
-           packet_id == kPlayServerboundChunkBatchAck ||
+    return packet_id == kPlayServerboundChunkBatchAck ||
            packet_id == kPlayServerboundConfigurationAck ||
            packet_id == kPlayServerboundKeepAlive ||
            packet_id == kPlayServerboundPlayerLoaded ||
@@ -932,24 +1071,18 @@ void ReleaseClient(const int fd)
     SetStage(fd, SessionStage::Closing);
     Lock lock;
     if (s_client_fd != fd) return;
-    if (s_upstream != nullptr && s_controlled_connection == s_upstream) {
-        try {
-            Frame neutral_input;
-            mc::AppendVarInt(neutral_input, 0);
-            s_upstream->ForwardTakeoverPacket(
-                kPlayServerboundPlayerInput, neutral_input);
-            s_upstream->ForwardTakeoverPacket(
-                kPlayServerboundTickEnd, {});
-        } catch (...) {
-        }
+    s_active_client_fd.store(-1, std::memory_order_release);
+    if (s_upstream != nullptr &&
+        s_controlled_connection.load(std::memory_order_acquire) == s_upstream) {
+        s_upstream->ReleaseTakeoverControl();
     }
-    s_controlled_connection = nullptr;
+    s_controlled_connection.store(nullptr, std::memory_order_release);
     s_client_fd = -1;
     s_login_session = false;
     s_disconnect_requested = false;
     s_client_in_play = false;
     s_replaying = false;
-    s_control_active = false;
+    s_control_active.store(false, std::memory_order_release);
     s_session_stage = SessionStage::Idle;
     std::memset(s_client_username, 0, sizeof(s_client_username));
     std::memset(s_client_peer, 0, sizeof(s_client_peer));
@@ -1049,6 +1182,8 @@ bool HandleLogin(const int fd, const std::int32_t protocol)
 
     SetStage(fd, SessionStage::Play);
     SetReceiveTimeout(fd, kPlayTimeoutMs);
+    bool movement_armed = false;
+    std::size_t discarded_startup_packets = 0;
     for (;;) {
         errno = 0;
         if (!ReceivePacket(fd, threshold, &packet_id, &payload)) {
@@ -1056,20 +1191,72 @@ bool HandleLogin(const int fd, const std::int32_t protocol)
                 SetFailure(fd, "play receive timed out");
             return true;
         }
-        Lock lock;
-        if (fd != s_client_fd || s_upstream == nullptr) return false;
-        if (packet_id == kPlayServerboundAcceptTeleport) {
-            if (!s_control_active) {
-                s_control_active = true;
-                ESP_LOGI(TAG, "%s now controls the upstream session",
-                         s_client_username);
+        mc::MinecraftConnection* upstream = nullptr;
+        {
+            Lock lock;
+            if (fd != s_client_fd || s_upstream == nullptr) return false;
+            if (packet_id == kPlayServerboundAcceptTeleport) {
+                std::size_t teleport_offset = 0;
+                std::int32_t teleport_id = 0;
+                if (!ReadVarIntBuffer(payload.data(), payload.size(),
+                                      &teleport_offset, &teleport_id) ||
+                    teleport_offset != payload.size()) {
+                    SetFailure(fd, "invalid teleport confirmation");
+                    return false;
+                }
+                if (teleport_id == kLocalTakeoverTeleportId) {
+                    if (!s_control_active.load(std::memory_order_acquire)) {
+                        s_control_active.store(true, std::memory_order_release);
+                        ESP_LOGI(TAG,
+                                 "%s confirmed takeover teleport; waiting for "
+                                 "client world load",
+                                 s_client_username);
+                    }
+                    continue;
+                }
+                if (!s_control_active.load(std::memory_order_acquire)) {
+                    // A real upstream teleport cannot have been delegated
+                    // before the private initialization teleport was
+                    // acknowledged.
+                    continue;
+                }
             }
-            continue;
+            if (!s_control_active.load(std::memory_order_acquire)) {
+                continue;
+            }
+            if (!movement_armed &&
+                packet_id != kPlayServerboundAcceptTeleport) {
+                if (packet_id == kPlayServerboundPlayerLoaded) {
+                    movement_armed = true;
+                    ESP_LOGI(
+                        TAG,
+                        "%s movement armed after client world load; "
+                        "discarded %u startup packets",
+                        s_client_username,
+                        static_cast<unsigned>(discarded_startup_packets));
+                    // The upstream bot already sent Player Loaded during its
+                    // original login. Here it is only the downstream readiness
+                    // signal and must not be duplicated upstream.
+                    continue;
+                }
+                ++discarded_startup_packets;
+                // While the terrain screen is open, vanilla sends TickEnd for
+                // up to 30 seconds without sending Player Loaded or ordinary
+                // movement. Forwarding those ticks would advance Grim's timer
+                // while its movement model is still owned by the paused bot.
+                continue;
+            }
+            if (FilterAutomaticServerbound(packet_id)) {
+                continue;
+            }
+            upstream = s_upstream;
         }
-        if (!s_control_active || FilterAutomaticServerbound(packet_id))
-            continue;
+
+        // The proxy state lock protects session ownership, not socket I/O.
+        // Keeping it held while the serverbound send blocks would also freeze
+        // cache/view-center updates and the takeover status endpoint.
         try {
-            s_upstream->ForwardTakeoverPacket(packet_id, payload);
+            upstream->ForwardTakeoverPacket(packet_id, payload);
         } catch (const std::exception& error) {
             ESP_LOGW(TAG, "downstream forwarding failed: %s",
                      error.what());
@@ -1084,6 +1271,9 @@ void ConfigureClientSocket(const int fd)
     const timeval send_timeout{2, 0};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout,
                sizeof(send_timeout));
+    const int send_buffer = 64 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_buffer,
+               sizeof(send_buffer));
     const int keepalive = 1;
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive,
                sizeof(keepalive));
@@ -1187,8 +1377,10 @@ void ServerTask(void*)
             SetFailure(client, "unknown exception in downstream session");
         }
         ReleaseClient(client);
+        xSemaphoreTake(s_send_mutex, portMAX_DELAY);
         shutdown(client, SHUT_RDWR);
         close(client);
+        xSemaphoreGive(s_send_mutex);
         ESP_LOGI(TAG, "downstream disconnected; bot control restored");
     }
 }
@@ -1200,12 +1392,20 @@ void Init()
 #ifdef CONFIG_MC_TAKEOVER_ENABLE
     s_mutex = xSemaphoreCreateRecursiveMutex();
     configASSERT(s_mutex != nullptr);
+    s_send_mutex = xSemaphoreCreateMutex();
+    configASSERT(s_send_mutex != nullptr);
+    s_outbound_queue =
+        xQueueCreate(kOutboundQueueDepth, sizeof(OutboundFrame*));
+    configASSERT(s_outbound_queue != nullptr);
 #endif
 }
 
 void Start()
 {
 #ifdef CONFIG_MC_TAKEOVER_ENABLE
+    const BaseType_t sender_created = xTaskCreate(
+        ClientboundSenderTask, "mc_takeover_tx", 6144, nullptr, 7, nullptr);
+    configASSERT(sender_created == pdPASS);
     const BaseType_t created = xTaskCreate(
         ServerTask, "mc_takeover", 16384, nullptr, 6, nullptr);
     configASSERT(created == pdPASS);
@@ -1219,7 +1419,7 @@ void AttachUpstream(const std::size_t account,
     if (account != 0 || connection == nullptr) return;
     Lock lock;
     s_upstream = connection;
-    s_controlled_connection = nullptr;
+    s_controlled_connection.store(nullptr, std::memory_order_release);
     ClearAllCachesLocked();
     ESP_LOGI(TAG, "account 0 upstream attached");
 #else
@@ -1235,7 +1435,8 @@ void DetachUpstream(const std::size_t account,
     if (account != 0 || connection == nullptr) return;
     Lock lock;
     if (s_upstream != connection) return;
-    s_controlled_connection = nullptr;
+    connection->ReleaseTakeoverControl();
+    s_controlled_connection.store(nullptr, std::memory_order_release);
     s_upstream = nullptr;
     s_upstream_play = false;
     if (s_client_fd >= 0) {
@@ -1264,24 +1465,39 @@ void OnUpstreamFrame(mc::MinecraftConnection* connection,
             return;
         }
 
-        Lock lock;
-        if (connection != s_upstream) return;
-        s_compression_threshold = compression_threshold;
-        if (phase == mc::ProtocolPhase::Configuration) {
-            StoreConfigurationLocked(frame, packet_id);
-        } else if (phase == mc::ProtocolPhase::Play) {
-            StorePlayLocked(frame, packet_id, prefix, prefix_length);
+        int client_fd = -1;
+        std::uint32_t generation = 0;
+        {
+            Lock lock;
+            if (connection != s_upstream) return;
+            s_compression_threshold = compression_threshold;
+            if (phase == mc::ProtocolPhase::Configuration) {
+                StoreConfigurationLocked(frame, packet_id);
+            } else if (phase == mc::ProtocolPhase::Play) {
+                StorePlayLocked(frame, packet_id, prefix, prefix_length);
+            }
+
+            if (s_client_fd >= 0 && s_client_in_play && !s_replaying &&
+                phase == mc::ProtocolPhase::Play &&
+                packet_id != kPlayClientboundKeepAlive &&
+                packet_id != kPlayClientboundPing) {
+                client_fd = s_client_fd;
+                generation = s_session_generation;
+            }
         }
 
-        if (s_client_fd >= 0 && s_client_in_play && !s_replaying &&
-            phase == mc::ProtocolPhase::Play &&
-            packet_id != kPlayClientboundKeepAlive &&
-            packet_id != kPlayClientboundPing) {
-            if (!SendRawFrame(s_client_fd, frame)) {
-                SetFailure(s_client_fd,
-                           "failed to forward a clientbound play packet");
-                shutdown(s_client_fd, SHUT_RDWR);
-            }
+        // Clientbound chunk bursts must never perform a blocking socket send
+        // on the upstream receive task. Otherwise one slow downstream reader
+        // stops KeepAlive processing and cache/view-center updates as well.
+        if (client_fd >= 0 &&
+            !EnqueueClientboundFrame(client_fd, generation, frame)) {
+            ESP_LOGW(TAG,
+                     "clientbound queue full (%u bytes); closing downstream",
+                     static_cast<unsigned>(
+                         s_outbound_queue_bytes.load(std::memory_order_relaxed)));
+            FailClientboundSession(
+                client_fd, generation,
+                "clientbound queue stalled while forwarding world data");
         }
     } catch (const std::bad_alloc&) {
         ESP_LOGW(TAG, "cache allocation failed; dropping takeover frame");
@@ -1296,10 +1512,13 @@ void OnUpstreamFrame(mc::MinecraftConnection* connection,
 #endif
 }
 
-bool Controls(const mc::MinecraftConnection* connection)
+bool ClientConfirmsTeleport(const mc::MinecraftConnection* connection)
 {
 #ifdef CONFIG_MC_TAKEOVER_ENABLE
-    return connection != nullptr && s_controlled_connection == connection;
+    return connection != nullptr &&
+           s_controlled_connection.load(std::memory_order_acquire) ==
+               connection &&
+           s_control_active.load(std::memory_order_acquire);
 #else
     (void)connection;
     return false;
@@ -1316,7 +1535,8 @@ Status GetStatus()
     status.upstream_ready = UpstreamReadyLocked();
     status.session_connected = s_client_fd >= 0;
     status.client_connected = s_login_session;
-    status.control_active = s_control_active;
+    status.control_active =
+        s_control_active.load(std::memory_order_acquire);
     std::strncpy(status.username, s_client_username,
                  sizeof(status.username) - 1);
     std::strncpy(status.peer, s_client_peer,

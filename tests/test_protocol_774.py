@@ -38,12 +38,13 @@ class Protocol774Test(unittest.TestCase):
     def test_protocol_number(self) -> None:
         self.assertRegex(MC_PROTOCOL_HEADER, r"kProtocolVersion\s*=\s*774\s*;")
 
-    def test_flat_spawn_confirmation_reports_grounded(self) -> None:
+    def test_spawn_confirmation_uses_authoritative_ground_state(self) -> None:
         position_handler = MC_PROTOCOL[
             MC_PROTOCOL.index("if (pid == PacketId::PlayClientbound::PlayerPosition)") :
             MC_PROTOCOL.index("if (pid == PacketId::PlayClientbound::Login)")
         ]
-        self.assertIn("confirm.push_back(0x01)", position_handler)
+        self.assertIn("confirm.push_back(on_ground_ ? 0x01 : 0x00)",
+                      position_handler)
 
     def test_play_clientbound_ids(self) -> None:
         self.assertEqual(
@@ -87,6 +88,8 @@ class Protocol774Test(unittest.TestCase):
                 "KeepAlive": 27,
                 "MovePlayerPos": 29,
                 "MovePlayerPosRot": 30,
+                "MovePlayerRot": 31,
+                "MovePlayerStatusOnly": 32,
                 "PlayerInput": 42,
                 "PlayerLoaded": 43,
                 "Pong": 44,

@@ -38,6 +38,7 @@ CONFIG_LWIP_MAX_SOCKETS=16
 # ── Minecraft AFK 项目配置 ─────────────────────────────────────────────────────
 # 有 8 MB PSRAM 时帧缓冲上限设为 1 MB
 CONFIG_MC_MAX_FRAME_LENGTH=1048576
+CONFIG_MC_TAKEOVER_MAX_CHUNKS=81
 CONFIG_MC_USE_WIFI=y
 CONFIG_MC_HOST="3c3u.org"
 CONFIG_MC_PORT=25565

@@ -66,8 +66,8 @@ void OnUpstreamFrame(mc::MinecraftConnection* connection,
                      const std::vector<std::uint8_t>& frame,
                      std::int32_t compression_threshold) noexcept;
 
-/// 无锁热路径：真人会话已开始时阻止 bot 的聊天、移动与交互写入。
-bool Controls(const mc::MinecraftConnection* connection);
+/// 无锁热路径：本地初始化传送确认完成后，真实服务端传送由真人负责确认。
+bool ClientConfirmsTeleport(const mc::MinecraftConnection* connection);
 
 Status GetStatus();
 bool DisconnectClient();
