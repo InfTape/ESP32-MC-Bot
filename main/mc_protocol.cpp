@@ -32,7 +32,6 @@
 
 #include "mc_protocol.hpp"
 #include "slot_reader.hpp"
-#include "takeover_proxy.hpp"
 #include "text_component.hpp"
 
 static const char* TAG = "mc_proto";
@@ -412,9 +411,9 @@ MinecraftConnection::~MinecraftConnection()
 const char* MinecraftConnection::StateName() const
 {
     switch (state_) {
-    case ProtocolPhase::Login:         return "login";
-    case ProtocolPhase::Configuration: return "configuration";
-    case ProtocolPhase::Play:          return "play";
+    case State::Login:         return "login";
+    case State::Configuration: return "configuration";
+    case State::Play:          return "play";
     }
     return "unknown";
 }
@@ -467,9 +466,9 @@ void MinecraftConnection::Run(const volatile bool& running)
         const std::int32_t pid = ReadVarInt(packet, offset);
 
         switch (state_) {
-        case ProtocolPhase::Login:         HandleLogin(pid, packet, offset);         break;
-        case ProtocolPhase::Configuration: HandleConfiguration(pid, packet, offset); break;
-        case ProtocolPhase::Play:          HandlePlay(pid, packet, offset);           break;
+        case State::Login:         HandleLogin(pid, packet, offset);         break;
+        case State::Configuration: HandleConfiguration(pid, packet, offset); break;
+        case State::Play:          HandlePlay(pid, packet, offset);           break;
         }
     }
 }
@@ -511,8 +510,6 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
     Bytes frame;
     socket_.ReceiveExact(frame, static_cast<std::size_t>(frame_len), running);
     received_wire_bytes_ += static_cast<std::uint64_t>(frame_len);
-    takeover_proxy::OnUpstreamFrame(this, state_, frame,
-                                    compression_threshold_);
 
     // 未启用压缩
     if (compression_threshold_ < 0) return frame;
@@ -599,7 +596,7 @@ void MinecraftConnection::SendConfigurationIdentity()
     // Client Information
     Bytes info;
     AppendString(info, "en_US");
-    info.push_back(4);          // view distance (9x9 chunks)
+    info.push_back(2);          // view distance
     AppendVarInt(info, 0);      // chat mode: disabled
     info.push_back(1);          // chat colours
     info.push_back(0);          // displayed skin parts: none
@@ -613,7 +610,6 @@ void MinecraftConnection::SendConfigurationIdentity()
 void MinecraftConnection::SendChatCommand(const std::string& command)
 {
     const MutexGuard guard(send_mutex_);
-    if (takeover_control_active_.load(std::memory_order_relaxed)) return;
 
     std::string cmd = command;
     if (!cmd.empty() && cmd[0] == '/') {
@@ -635,109 +631,9 @@ void MinecraftConnection::SendChatCommand(const std::string& command)
     }
 }
 
-bool MinecraftConnection::ReadyForChat() const
-{
-    return state_ == ProtocolPhase::Play &&
-           !takeover_control_active_.load(std::memory_order_acquire);
-}
-
-bool MinecraftConnection::AcquireTakeoverControl(PlayerPose* pose)
-{
-    if (pose == nullptr) return false;
-    const MutexGuard guard(send_mutex_);
-    if (state_ != ProtocolPhase::Play || !has_position_ ||
-        takeover_control_active_.load(std::memory_order_relaxed)) {
-        return false;
-    }
-
-    takeover_control_active_.store(true, std::memory_order_release);
-    pose->x = x_;
-    pose->y = y_;
-    pose->z = z_;
-    pose->yaw = yaw_;
-    pose->pitch = pitch_;
-    pose->on_ground = on_ground_;
-    ESP_LOGI(TAG, "[takeover] bot writer paused at (%.3f, %.3f, %.3f)",
-             x_, y_, z_);
-    return true;
-}
-
-void MinecraftConnection::ReleaseTakeoverControl() noexcept
-{
-    const MutexGuard guard(send_mutex_);
-    if (!takeover_control_active_.load(std::memory_order_relaxed)) return;
-
-    try {
-        if (state_ == ProtocolPhase::Play) {
-            if (last_player_input_flags_ != 0) {
-                Bytes neutral_input;
-                AppendVarInt(neutral_input, 0);
-                SendPacket(PacketId::PlayServerbound::PlayerInput,
-                           neutral_input);
-                last_player_input_flags_ = 0;
-            }
-            // Do not synthesize a TickEnd at this asynchronous hand-off point.
-            // The takeover client's final tick may just have ended and the bot
-            // movement task will close the next tick naturally. An extra end
-            // here creates a packets=2/3 TickTimer burst on reconnect.
-        }
-    } catch (...) {
-        // Releasing ownership must not leave a reconnecting connection blocked.
-    }
-    takeover_control_active_.store(false, std::memory_order_release);
-    ESP_LOGI(TAG, "[takeover] bot writer resumed at (%.3f, %.3f, %.3f)",
-             x_, y_, z_);
-}
-
-void MinecraftConnection::ForwardTakeoverPacket(
-    const std::int32_t packet_id, const Bytes& payload)
-{
-    const MutexGuard guard(send_mutex_);
-    if (state_ != ProtocolPhase::Play ||
-        !takeover_control_active_.load(std::memory_order_relaxed)) {
-        return;
-    }
-
-    if ((packet_id == PacketId::PlayServerbound::MovePlayerPos ||
-         packet_id == PacketId::PlayServerbound::MovePlayerPosRot) &&
-        payload.size() >= 24) {
-        x_ = ReadDouble(payload, 0);
-        y_ = ReadDouble(payload, 8);
-        z_ = ReadDouble(payload, 16);
-        has_position_ = true;
-        if (packet_id == PacketId::PlayServerbound::MovePlayerPosRot &&
-            payload.size() >= 32) {
-            yaw_ = ReadFloat(payload, 24);
-            pitch_ = ReadFloat(payload, 28);
-        }
-        const std::size_t flags_offset =
-            packet_id == PacketId::PlayServerbound::MovePlayerPosRot ? 32 : 24;
-        if (payload.size() > flags_offset)
-            on_ground_ = (payload[flags_offset] & 0x01U) != 0;
-    } else if (packet_id == PacketId::PlayServerbound::MovePlayerRot &&
-               payload.size() >= 8) {
-        // Move Player Rotation
-        yaw_ = ReadFloat(payload, 0);
-        pitch_ = ReadFloat(payload, 4);
-        if (payload.size() > 8)
-            on_ground_ = (payload[8] & 0x01U) != 0;
-    } else if (packet_id == PacketId::PlayServerbound::MovePlayerStatusOnly &&
-               !payload.empty()) {
-        on_ground_ = (payload[0] & 0x01U) != 0;
-    } else if (packet_id == PacketId::PlayServerbound::PlayerInput) {
-        std::size_t off = 0;
-        const std::int32_t flags = ReadVarInt(payload, off);
-        last_player_input_flags_ =
-            static_cast<std::uint8_t>(flags & 0x7f);
-    }
-
-    SendPacket(packet_id, payload);
-}
-
 void MinecraftConnection::SendChatMessage(const std::string& message)
 {
     const MutexGuard guard(send_mutex_);
-    if (takeover_control_active_.load(std::memory_order_relaxed)) return;
 
     Bytes payload;
     AppendString(payload, message);
@@ -763,8 +659,7 @@ void MinecraftConnection::SendMovementTick(const std::uint8_t input_flags,
                                            const float* yaw_deg)
 {
     const MutexGuard guard(send_mutex_);
-    if (state_ != ProtocolPhase::Play || !has_position_ ||
-        takeover_control_active_.load(std::memory_order_relaxed)) {
+    if (state_ != State::Play || !has_position_) {
         return;
     }
 
@@ -787,10 +682,7 @@ void MinecraftConnection::StepMove(const double dx, const double dy, const doubl
                                    const bool on_ground, const float* yaw_deg)
 {
     const MutexGuard guard(send_mutex_);
-    if (!has_position_ ||
-        takeover_control_active_.load(std::memory_order_relaxed)) {
-        return;
-    }
+    if (!has_position_) return;
 
     x_ += dx;
     y_ += dy;
@@ -825,7 +717,6 @@ bool MinecraftConnection::GetPosition(double* x, double* y, double* z) const
 void MinecraftConnection::SendUseItem()
 {
     const MutexGuard guard(send_mutex_);
-    if (takeover_control_active_.load(std::memory_order_relaxed)) return;
 
     Bytes payload;
     AppendVarInt(payload, 0);            // hand：主手
@@ -844,7 +735,6 @@ void MinecraftConnection::SendUseItemOn(const std::int32_t bx, const std::int32_
                                         const std::int32_t bz, const std::int32_t face)
 {
     const MutexGuard guard(send_mutex_);
-    if (takeover_control_active_.load(std::memory_order_relaxed)) return;
 
     Bytes payload;
     AppendVarInt(payload, 0);                        // hand：主手
@@ -868,7 +758,7 @@ void MinecraftConnection::SendUseItemOn(const std::int32_t bx, const std::int32_
 // ── 实体追踪与攻击 ───────────────────────────────────────────────────────────
 
 /// 实体相关 clientbound 包的统一入口；返回 true = 已处理。
-/// 视距设为 4（ClientInformation），服务器只同步附近实体，映射表仍有硬上限；
+/// 视距设为 2（ClientInformation），服务器只同步附近少量实体，映射表很小；
 /// 上限 256 条作熔断，防止异常服务器撑爆内存
 bool MinecraftConnection::HandleEntityPacket(const std::int32_t pid, const Bytes& pkt,
                                              const std::size_t off)
@@ -951,10 +841,7 @@ MinecraftConnection::AttackOutcome MinecraftConnection::AttackNearest()
 {
     const MutexGuard guard(send_mutex_);
     AttackOutcome outcome{false, 0, 0.0};
-    if (!has_position_ ||
-        takeover_control_active_.load(std::memory_order_relaxed)) {
-        return outcome;
-    }
+    if (!has_position_) return outcome;
 
     // 原版近战触及距离 3 格（按脚底坐标近似）
     double best = 3.0 * 3.0;
@@ -1360,7 +1247,6 @@ void MinecraftConnection::SendHoldSlot(const std::uint8_t slot)
 {
     if (slot > 8) return;
     const MutexGuard guard(send_mutex_);
-    if (takeover_control_active_.load(std::memory_order_relaxed)) return;
     Bytes payload;
     AppendInt16(payload, slot);
     SendPacket(PacketId::PlayServerbound::SetCarriedItem, payload);
@@ -1382,7 +1268,7 @@ void MinecraftConnection::HandleLogin(const std::int32_t pid, const Bytes& pkt,
     }
     if (pid == PacketId::LoginClientbound::LoginFinished) {
         SendPacket(PacketId::LoginServerbound::Acknowledged);
-        state_ = ProtocolPhase::Configuration;
+        state_ = State::Configuration;
         SendConfigurationIdentity();
         ESP_LOGI(TAG, "[login] accepted; entered Configuration state");
         return;
@@ -1413,7 +1299,7 @@ void MinecraftConnection::HandleConfiguration(const std::int32_t pid, const Byte
     }
     if (pid == PacketId::ConfigurationClientbound::Finish) {
         SendPacket(PacketId::ConfigurationServerbound::Finish);
-        state_ = ProtocolPhase::Play;
+        state_ = State::Play;
         ESP_LOGI(TAG, "[config] finished; entered Play state");
         return;
     }
@@ -1430,10 +1316,7 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
     if (pid == PacketId::PlayClientbound::KeepAlive) {
         const std::int64_t id = ReadInt64(pkt, off);
         const Bytes payload = CopyPayload(pkt, off, 8);
-        if (!takeover_proxy::ForwardAutomaticClientbound(
-                this, pid, payload)) {
-            SendPacket(PacketId::PlayServerbound::KeepAlive, payload);
-        }
+        SendPacket(PacketId::PlayServerbound::KeepAlive, payload);
         ++keepalive_count_;
         ESP_LOGI(TAG, "[play] KeepAlive %" PRId64 " replied; rcvd %" PRIu64 " KiB; pings %" PRIu64,
                  id, received_wire_bytes_ / 1024ULL, ping_count_);
@@ -1443,10 +1326,7 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
         const std::int32_t id = ReadInt32(pkt, off);
         (void)id;
         const Bytes payload = CopyPayload(pkt, off, 4);
-        if (!takeover_proxy::ForwardAutomaticClientbound(
-                this, pid, payload)) {
-            SendPacket(PacketId::PlayServerbound::Pong, payload);
-        }
+        SendPacket(PacketId::PlayServerbound::Pong, payload);
         ++ping_count_;
         return;
     }
@@ -1496,17 +1376,6 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
             yaw_   = (rel & 0x08) ? yaw_ + pyaw : pyaw;
             pitch_ = (rel & 0x10) ? pitch_ + ppitch : ppitch;
             has_position_ = true;
-        }
-
-        // 真人接管确认完成后，纠偏包已经转发给真人，只允许真人回报
-        // PosRot/AcceptTeleportation。固件继续更新权威姿态，但不再成为
-        // 第二个 movement writer。
-        if (takeover_proxy::ClientConfirmsTeleport(this)) {
-            ESP_LOGI(TAG,
-                     "[play] teleport %" PRId32
-                     " delegated to takeover client at (%.1f, %.1f, %.1f)",
-                     tp_id, x_, y_, z_);
-            return;
         }
 
         // Bot 控制阶段的原版顺序：先以 PosRot 回报落点，再 Accept。
@@ -1564,7 +1433,7 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
 
     if (pid == PacketId::PlayClientbound::StartConfiguration) {
         SendPacket(PacketId::PlayServerbound::ConfigurationAcknowledged);
-        state_ = ProtocolPhase::Configuration;
+        state_ = State::Configuration;
         ESP_LOGI(TAG, "[play] Start Configuration received; returned to Configuration state");
         return;
     }

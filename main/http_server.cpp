@@ -44,7 +44,6 @@
 #include "account_manager.hpp"
 #include "cJSON.h"
 #include "log_buffer.hpp"
-#include "takeover_proxy.hpp"
 
 // 物品注册表 ID → 名称、方块状态 ID → 方块名（生成文件，协议 774）
 #include "item_names.inc"
@@ -291,57 +290,6 @@ static esp_err_t account_disconnect_post(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
     account_manager::Disconnect(account_index(req));
-    return send_json(req, "200 OK", "{\"ok\":true}");
-}
-
-static esp_err_t takeover_get(httpd_req_t* req)
-{
-    if (!auth_ok(req)) return reject_unauthorized(req);
-    const takeover_proxy::Status st = takeover_proxy::GetStatus();
-    char json[1024];
-    snprintf(
-        json, sizeof(json),
-        "{\"ok\":true,\"enabled\":%s,\"listening\":%s,\"port\":%d,"
-        "\"upstream_ready\":%s,\"session_connected\":%s,"
-        "\"client_connected\":%s,\"control_active\":%s,"
-        "\"username\":\"%s\",\"peer\":\"%s\",\"stage\":\"%s\","
-        "\"last_error_stage\":\"%s\",\"last_error\":\"%s\","
-        "\"has_view_center\":%s,\"view_center\":[%ld,%ld],"
-        "\"view_distance\":%ld,"
-        "\"cache_bytes\":%u,\"config_frames\":%u,"
-        "\"bootstrap_frames\":%u,\"chunks\":%u,"
-        "\"player_list_frames\":%u,\"player_entities\":%u}",
-        st.enabled ? "true" : "false",
-        st.listening ? "true" : "false",
-        CONFIG_MC_TAKEOVER_PORT,
-        st.upstream_ready ? "true" : "false",
-        st.session_connected ? "true" : "false",
-        st.client_connected ? "true" : "false",
-        st.control_active ? "true" : "false",
-        st.username,
-        st.peer,
-        st.stage,
-        st.last_error_stage,
-        st.last_error,
-        st.has_view_center ? "true" : "false",
-        static_cast<long>(st.view_center_x),
-        static_cast<long>(st.view_center_z),
-        static_cast<long>(st.view_distance),
-        static_cast<unsigned>(st.cache_bytes),
-        static_cast<unsigned>(st.config_frames),
-        static_cast<unsigned>(st.bootstrap_frames),
-        static_cast<unsigned>(st.chunks),
-        static_cast<unsigned>(st.player_list_frames),
-        static_cast<unsigned>(st.player_entities));
-    return send_json(req, "200 OK", json);
-}
-
-static esp_err_t takeover_disconnect_post(httpd_req_t* req)
-{
-    if (!auth_ok(req)) return reject_unauthorized(req);
-    if (!takeover_proxy::DisconnectClient())
-        return send_json(req, "409 Conflict",
-                         "{\"ok\":false,\"error\":\"no takeover client connected\"}");
     return send_json(req, "200 OK", "{\"ok\":true}");
 }
 
@@ -745,8 +693,6 @@ void http_server_start()
         { .uri = "/account",   .method = HTTP_POST, .handler = account_update_post, .user_ctx = nullptr },
         { .uri = "/account/connect", .method = HTTP_POST, .handler = account_connect_post, .user_ctx = nullptr },
         { .uri = "/account/disconnect", .method = HTTP_POST, .handler = account_disconnect_post, .user_ctx = nullptr },
-        { .uri = "/takeover",  .method = HTTP_GET,  .handler = takeover_get, .user_ctx = nullptr },
-        { .uri = "/takeover/disconnect", .method = HTTP_POST, .handler = takeover_disconnect_post, .user_ctx = nullptr },
         { .uri = "/status",    .method = HTTP_GET,  .handler = status_get,    .user_ctx = nullptr },
         { .uri = "/log",       .method = HTTP_GET,  .handler = log_get,       .user_ctx = nullptr },
         { .uri = "/inventory", .method = HTTP_GET,  .handler = inventory_get, .user_ctx = nullptr },

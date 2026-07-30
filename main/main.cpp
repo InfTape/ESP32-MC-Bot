@@ -12,7 +12,6 @@
 #include "network_init.hpp"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
-#include "takeover_proxy.hpp"
 
 static const char* TAG = "main";
 static volatile bool g_running = true;
@@ -63,7 +62,6 @@ extern "C" void app_main(void)
 
     bot_control::Init();
     account_manager::Init();
-    takeover_proxy::Init();
 
     std::string ip_addr;
     try {
@@ -80,7 +78,6 @@ extern "C" void app_main(void)
              ip_addr.c_str(), CONFIG_MC_HTTP_PORT);
 #endif
 
-    takeover_proxy::Start();
     account_manager::StartTasks();
     xTaskCreate(monitor_task, "monitor", 4096, nullptr, 2, nullptr);
     ESP_LOGI(TAG, "Account tasks started");

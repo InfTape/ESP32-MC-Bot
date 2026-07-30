@@ -8,7 +8,6 @@
 //   - g_running 作为 const volatile bool& 参数传入，由调用方控制生命周期
 //   - 帧大小上限由 Kconfig CONFIG_MC_MAX_FRAME_LENGTH 决定
 
-#include <atomic>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -24,12 +23,6 @@ using Bytes = std::vector<std::uint8_t>;
 
 // 协议版本（Minecraft Java 1.21.11）
 inline constexpr std::int32_t kProtocolVersion = 774;
-
-enum class ProtocolPhase : std::uint8_t {
-    Login,
-    Configuration,
-    Play,
-};
 
 // ── 编码工具函数 ──────────────────────────────────────────────────────────────
 
@@ -135,7 +128,7 @@ public:
     };
     AttackOutcome AttackNearest();
 
-    /// 当前追踪的实体数量（视距 4 范围内服务器同步的实体）
+    /// 当前追踪的实体数量（视距 2 范围内服务器同步的实体）
     std::size_t EntityCount() const;
 
     // ── 背包 ─────────────────────────────────────────────────────────────────
@@ -187,30 +180,7 @@ public:
     void RequestDisconnect() { socket_.Shutdown(); }
 
     /// 仅在 Play 状态下允许注入聊天/指令（其他状态发出会被服务器判为协议错误）
-    bool ReadyForChat() const;
-
-    /// 将真人客户端的服务端方向数据包写入现有上游会话。
-    /// 仅 AcquireTakeoverControl 成功后允许写入；真人移动同时更新权威姿态。
-    void ForwardTakeoverPacket(std::int32_t packet_id, const Bytes& payload);
-
-    struct PlayerPose {
-        double x, y, z;
-        float yaw, pitch;
-        bool on_ground;
-    };
-
-    /// 在发送互斥锁内停止 Bot 业务写入并取得同一时刻的权威姿态。
-    /// 真人确认本地初始化传送前，Play 自动包仍由固件处理；确认后连同
-    /// KeepAlive/Ping 一起交给真人，确保上游始终只有一个有序写者。
-    bool AcquireTakeoverControl(PlayerPose* pose);
-
-    /// 发送中立输入并把唯一上游写者交还给 Bot。
-    void ReleaseTakeoverControl() noexcept;
-
-    bool TakeoverControlActive() const
-    {
-        return takeover_control_active_.load(std::memory_order_acquire);
-    }
+    bool ReadyForChat() const { return state_ == State::Play; }
 
     /// 首个 Synchronize Player Position 解析成功后为 true（移动的前提）
     bool HasPosition() const { return has_position_; }
@@ -243,9 +213,11 @@ private:
                                 std::int32_t uncomp_len);
     bool CurrentChunk(std::int32_t* cx, std::int32_t* cz) const;
 
+    enum class State { Login, Configuration, Play };
+
     TcpSocket     socket_;
     // volatile：Run() 所在任务写、控制任务读（ReadyForChat / HasPosition 门禁）
-    volatile ProtocolPhase state_        = ProtocolPhase::Login;
+    volatile State state_                = State::Login;
     volatile bool has_position_          = false;
     std::int32_t  compression_threshold_ = -1;
     std::string   auth_password_;
@@ -261,8 +233,6 @@ private:
     bool          on_ground_ = true;
     std::uint8_t  last_player_input_flags_ = 0;
     std::int32_t  sequence_ = 0;   // 方块交互包的 sequence 计数器
-    std::atomic_bool takeover_control_active_{false};
-
     // 实体追踪（send_mutex_ 内读写）。living = 出现过朝向证据 = 可攻击
     struct TrackedEntity {
         double x, y, z;
