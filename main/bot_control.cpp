@@ -423,6 +423,7 @@ Status GetStatus(const std::size_t account)
     status.rx_bytes = conn->ReceivedWireBytes();
     status.keepalives = conn->KeepAliveCount();
     status.pings = conn->PingCount();
+    status.rank = conn->GetRankText();
     return status;
 }
 

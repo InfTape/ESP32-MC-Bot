@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "main.cpp"
         "mc_protocol.cpp"
+        "text_component.cpp"
         "network_init.cpp"
         "bot_control.cpp"
         "account_manager.cpp"

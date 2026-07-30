@@ -69,6 +69,8 @@ class Protocol774Test(unittest.TestCase):
                 "RotateHead": 81,
                 "SetHeldSlot": 103,
                 "SetPlayerInventory": 106,
+                "SetTitleSubtitle": 110,
+                "SetTitleText": 112,
                 "StartConfiguration": 116,
                 "TeleportEntity": 123,
             },

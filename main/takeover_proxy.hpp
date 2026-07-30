@@ -66,6 +66,13 @@ void OnUpstreamFrame(mc::MinecraftConnection* connection,
                      const std::vector<std::uint8_t>& frame,
                      std::int32_t compression_threshold) noexcept;
 
+/// 接管客户端确认本地初始化传送后，Play KeepAlive/Ping 必须沿同一条
+/// 下游连接往返，保持 Grim 事务屏障与移动/传送确认的原始顺序。
+/// 返回 true 表示该包已交给下游，固件不得再代答。
+bool ForwardAutomaticClientbound(
+    mc::MinecraftConnection* connection, std::int32_t packet_id,
+    const std::vector<std::uint8_t>& payload) noexcept;
+
 /// 无锁热路径：本地初始化传送确认完成后，真实服务端传送由真人负责确认。
 bool ClientConfirmsTeleport(const mc::MinecraftConnection* connection);
 

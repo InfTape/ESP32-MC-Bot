@@ -141,6 +141,18 @@ static std::size_t account_index(httpd_req_t* req)
     return 0;
 }
 
+static std::string json_escape(const std::string& value)
+{
+    std::string escaped;
+    escaped.reserve(value.size() + 8);
+    for (const unsigned char byte : value) {
+        if (byte == '"' || byte == '\\') escaped.push_back('\\');
+        if (byte >= 0x20U && byte != 0x7FU)
+            escaped.push_back(static_cast<char>(byte));
+    }
+    return escaped;
+}
+
 static esp_err_t send_action_result(httpd_req_t* req, const bot_control::SendResult result)
 {
     switch (result) {
@@ -340,13 +352,14 @@ static esp_err_t status_get(httpd_req_t* req)
     account_manager::GetInfo(account, &info);
     const long long uptime_s = esp_timer_get_time() / 1000000LL;
 
-    char json[640];
+    const std::string rank = json_escape(st.rank);
+    char json[896];
     snprintf(json, sizeof(json),
              "{\"ok\":true,\"connected\":%s,\"state\":\"%s\",\"action\":\"%s\","
              "\"has_pos\":%s,\"pos\":[%.2f,%.2f,%.2f],\"entities\":%u,\"uptime_s\":%lld,"
              "\"heap_free\":%u,\"heap_min\":%u,"
              "\"rx_kib\":%llu,\"keepalives\":%llu,\"pings\":%llu,"
-             "\"server\":\"%s:%d\",\"username\":\"%s\"}",
+             "\"server\":\"%s:%d\",\"username\":\"%s\",\"rank\":\"%s\"}",
              st.connected ? "true" : "false", st.state, st.action,
              st.has_pos ? "true" : "false", st.x, st.y, st.z,
              static_cast<unsigned>(st.entities), uptime_s,
@@ -355,7 +368,7 @@ static esp_err_t status_get(httpd_req_t* req)
              static_cast<unsigned long long>(st.rx_bytes / 1024ULL),
              static_cast<unsigned long long>(st.keepalives),
              static_cast<unsigned long long>(st.pings),
-             CONFIG_MC_HOST, CONFIG_MC_PORT, info.username);
+             CONFIG_MC_HOST, CONFIG_MC_PORT, info.username, rank.c_str());
     return send_json(req, "200 OK", json);
 }
 

@@ -79,6 +79,7 @@ details{color:var(--muted);font-size:13px;margin-top:10px}
 <h1>ESP32-MC-Bot 控制台<small id="who"></small></h1>
 <dl style="margin-top:10px">
 <dt>连接状态</dt><dd id="st">连接设备中…</dd>
+<dt>排队序号</dt><dd id="rank">–</dd>
 <dt>目标服务器</dt><dd id="server">–</dd>
 <dt>坐标</dt><dd id="pos">–</dd>
 <dt>当前动作</dt><dd id="act">–</dd>
@@ -253,6 +254,7 @@ async function poll(){
     $('st').textContent=STATE[s.state]||s.state;
     $('st').style.color=s.state==='play'?'var(--accent)':(s.connected?'inherit':'var(--danger)');
     $('who').textContent=s.username;
+    $('rank').textContent=s.rank||'–';
     $('server').textContent=s.server;
     $('pos').textContent=s.has_pos?s.pos.map(v=>v.toFixed(1)).join(', '):'未同步';
     $('act').textContent=ACT[s.action]||s.action;

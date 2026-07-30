@@ -33,6 +33,7 @@
 #include "mc_protocol.hpp"
 #include "slot_reader.hpp"
 #include "takeover_proxy.hpp"
+#include "text_component.hpp"
 
 static const char* TAG = "mc_proto";
 
@@ -222,6 +223,8 @@ namespace PlayClientbound {
     constexpr std::int32_t RotateHead        = 81;
     constexpr std::int32_t SetHeldSlot       = 103;
     constexpr std::int32_t SetPlayerInventory= 106;
+    constexpr std::int32_t SetTitleSubtitle  = 110;
+    constexpr std::int32_t SetTitleText      = 112;
     constexpr std::int32_t StartConfiguration= 116;
     constexpr std::int32_t TeleportEntity    = 123;
 }
@@ -416,6 +419,12 @@ const char* MinecraftConnection::StateName() const
     return "unknown";
 }
 
+std::string MinecraftConnection::GetRankText() const
+{
+    const MutexGuard guard(send_mutex_);
+    return latest_subtitle_.empty() ? latest_title_ : latest_subtitle_;
+}
+
 void MinecraftConnection::Connect(const std::string& host, const std::uint16_t port,
                                   const std::string& username,
                                   const std::string& auth_password)
@@ -423,6 +432,11 @@ void MinecraftConnection::Connect(const std::string& host, const std::uint16_t p
     if (username.empty() || username.size() > 16)
         throw std::runtime_error("offline username must be 1-16 bytes");
     auth_password_ = auth_password;
+    {
+        const MutexGuard guard(send_mutex_);
+        latest_title_.clear();
+        latest_subtitle_.clear();
+    }
 
     socket_.Connect(host, port);
     ESP_LOGI(TAG, "[network] connected to %s:%" PRIu16, host.c_str(), port);
@@ -1415,8 +1429,11 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
 
     if (pid == PacketId::PlayClientbound::KeepAlive) {
         const std::int64_t id = ReadInt64(pkt, off);
-        SendPacket(PacketId::PlayServerbound::KeepAlive,
-                   CopyPayload(pkt, off, 8));
+        const Bytes payload = CopyPayload(pkt, off, 8);
+        if (!takeover_proxy::ForwardAutomaticClientbound(
+                this, pid, payload)) {
+            SendPacket(PacketId::PlayServerbound::KeepAlive, payload);
+        }
         ++keepalive_count_;
         ESP_LOGI(TAG, "[play] KeepAlive %" PRId64 " replied; rcvd %" PRIu64 " KiB; pings %" PRIu64,
                  id, received_wire_bytes_ / 1024ULL, ping_count_);
@@ -1425,9 +1442,30 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
     if (pid == PacketId::PlayClientbound::Ping) {
         const std::int32_t id = ReadInt32(pkt, off);
         (void)id;
-        SendPacket(PacketId::PlayServerbound::Pong,
-                   CopyPayload(pkt, off, 4));
+        const Bytes payload = CopyPayload(pkt, off, 4);
+        if (!takeover_proxy::ForwardAutomaticClientbound(
+                this, pid, payload)) {
+            SendPacket(PacketId::PlayServerbound::Pong, payload);
+        }
         ++ping_count_;
+        return;
+    }
+    if (pid == PacketId::PlayClientbound::SetTitleText ||
+        pid == PacketId::PlayClientbound::SetTitleSubtitle) {
+        std::string text;
+        if (ParseTextComponent(pkt, off, &text) && !text.empty()) {
+            {
+                const MutexGuard guard(send_mutex_);
+                if (pid == PacketId::PlayClientbound::SetTitleSubtitle)
+                    latest_subtitle_ = text;
+                else
+                    latest_title_ = text;
+            }
+            ESP_LOGI(TAG, "[play] rank %s: %s",
+                     pid == PacketId::PlayClientbound::SetTitleSubtitle
+                         ? "subtitle" : "title",
+                     text.c_str());
+        }
         return;
     }
     if (pid == PacketId::PlayClientbound::PlayerPosition) {

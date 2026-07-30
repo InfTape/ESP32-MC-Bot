@@ -168,7 +168,7 @@ http://<设备IP>/
 | `/account/disconnect?account=0` | POST | 立即退出指定账号，并停止自动重连 |
 | `/takeover` | GET | 接管代理监听、缓存、玩家、控制状态，以及当前客户端的 `peer`、`stage`、`last_error_stage`、`last_error` |
 | `/takeover/disconnect` | POST | 强制断开当前代理连接（包括握手、状态查询、登录、配置或 Play 阶段）并恢复 bot 控制 |
-| `/status` | GET | JSON 状态：连接状态、坐标、当前动作、附近实体数、在线时长、堆内存、流量与心跳统计 |
+| `/status` | GET | JSON 状态：连接状态、排队序号 `rank`、坐标、当前动作、附近实体数、在线时长、堆内存、流量与心跳统计；`rank` 与参考 Mineflayer 一致，优先取最近的 subtitle，否则取 title |
 | `/log` | GET | 设备日志增量拉取：`?since=<游标>` 起始位置，响应头 `X-Log-Next` 带回新游标（首次用 `since=0`）。esp_log 全量镜像（含 Wi-Fi/协议栈日志），环形缓冲默认 16 KB（menuconfig 可调，有 PSRAM 时零内部内存开销） |
 | `/say` | POST | 请求体 = 聊天内容（UTF-8 纯文本，≤256 字节） |
 | `/cmd` | POST | 请求体 = 指令，开头 `/` 可省略（如 `home` 或 `/home`） |
@@ -230,6 +230,7 @@ ESP32-MC-Bot/
 └── main/
     ├── main.cpp               # 程序入口 app_main、网络与双账号任务调度
     ├── mc_protocol.hpp / .cpp # Minecraft 1.21.11 (774) 底层协议解包/打包/Zlib解压与过滤逻辑
+    ├── text_component.hpp / .cpp # title/subtitle 的 Network NBT 文本提取
     ├── network_init.hpp / .cpp # 统一网络初始化接口（自适应切换 Wi-Fi 与 OpenEth）
     ├── account_manager.hpp / .cpp # 双账号 NVS 配置、独立连接任务与登录/退出管理
     ├── bot_control.hpp / .cpp # 双连接运行时控制与独立移动队列

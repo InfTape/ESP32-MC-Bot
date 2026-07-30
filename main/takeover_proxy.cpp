@@ -66,6 +66,10 @@ constexpr std::int32_t kPlayServerboundAcceptTeleport = 0;
 constexpr std::int32_t kPlayServerboundChunkBatchAck = 10;
 constexpr std::int32_t kPlayServerboundConfigurationAck = 15;
 constexpr std::int32_t kPlayServerboundKeepAlive = 27;
+constexpr std::int32_t kPlayServerboundMovePos = 29;
+constexpr std::int32_t kPlayServerboundMovePosRot = 30;
+constexpr std::int32_t kPlayServerboundMoveRot = 31;
+constexpr std::int32_t kPlayServerboundMoveStatusOnly = 32;
 constexpr std::int32_t kPlayServerboundPlayerLoaded = 43;
 constexpr std::int32_t kPlayServerboundPong = 44;
 // This teleport exists only between the ESP32 proxy and the downstream client.
@@ -725,31 +729,42 @@ void ClientboundSenderTask(void*)
     }
 }
 
-bool SendPacket(const int fd, const std::int32_t threshold,
-                const std::int32_t packet_id, const Frame& payload = {})
+bool BuildPacketFrame(const std::int32_t threshold,
+                      const std::int32_t packet_id, const Frame& payload,
+                      Frame* frame)
 {
+    if (frame == nullptr) return false;
     Frame packet;
     mc::AppendVarInt(packet, packet_id);
     packet.insert(packet.end(), payload.begin(), payload.end());
 
-    Frame frame;
+    frame->clear();
     if (threshold < 0) {
-        frame = std::move(packet);
+        *frame = std::move(packet);
     } else if (packet.size() < static_cast<std::size_t>(threshold)) {
-        mc::AppendVarInt(frame, 0);
-        frame.insert(frame.end(), packet.begin(), packet.end());
+        mc::AppendVarInt(*frame, 0);
+        frame->insert(frame->end(), packet.begin(), packet.end());
     } else {
-        mc::AppendVarInt(frame, static_cast<std::int32_t>(packet.size()));
+        mc::AppendVarInt(*frame, static_cast<std::int32_t>(packet.size()));
         uLongf compressed_size =
             compressBound(static_cast<uLong>(packet.size()));
-        const std::size_t start = frame.size();
-        frame.resize(start + compressed_size);
+        const std::size_t start = frame->size();
+        frame->resize(start + compressed_size);
         const int result = compress2(
-            frame.data() + start, &compressed_size, packet.data(),
+            frame->data() + start, &compressed_size, packet.data(),
             static_cast<uLong>(packet.size()), Z_DEFAULT_COMPRESSION);
         if (result != Z_OK) return false;
-        frame.resize(start + compressed_size);
+        frame->resize(start + compressed_size);
     }
+    return true;
+}
+
+bool SendPacket(const int fd, const std::int32_t threshold,
+                const std::int32_t packet_id, const Frame& payload = {})
+{
+    Frame frame;
+    if (!BuildPacketFrame(threshold, packet_id, payload, &frame))
+        return false;
     return SendRawFrame(fd, frame);
 }
 
@@ -1061,9 +1076,21 @@ bool FilterAutomaticServerbound(const std::int32_t packet_id)
 {
     return packet_id == kPlayServerboundChunkBatchAck ||
            packet_id == kPlayServerboundConfigurationAck ||
-           packet_id == kPlayServerboundKeepAlive ||
-           packet_id == kPlayServerboundPlayerLoaded ||
+           packet_id == kPlayServerboundPlayerLoaded;
+}
+
+bool IsClientAutomaticReply(const std::int32_t packet_id)
+{
+    return packet_id == kPlayServerboundKeepAlive ||
            packet_id == kPlayServerboundPong;
+}
+
+bool IsMovementPacket(const std::int32_t packet_id)
+{
+    return packet_id == kPlayServerboundMovePos ||
+           packet_id == kPlayServerboundMovePosRot ||
+           packet_id == kPlayServerboundMoveRot ||
+           packet_id == kPlayServerboundMoveStatusOnly;
 }
 
 void ReleaseClient(const int fd)
@@ -1183,6 +1210,7 @@ bool HandleLogin(const int fd, const std::int32_t protocol)
     SetStage(fd, SessionStage::Play);
     SetReceiveTimeout(fd, kPlayTimeoutMs);
     bool movement_armed = false;
+    bool discard_post_load_movement = false;
     std::size_t discarded_startup_packets = 0;
     for (;;) {
         errno = 0;
@@ -1224,10 +1252,12 @@ bool HandleLogin(const int fd, const std::int32_t protocol)
             if (!s_control_active.load(std::memory_order_acquire)) {
                 continue;
             }
-            if (!movement_armed &&
+            const bool automatic_reply = IsClientAutomaticReply(packet_id);
+            if (!automatic_reply && !movement_armed &&
                 packet_id != kPlayServerboundAcceptTeleport) {
                 if (packet_id == kPlayServerboundPlayerLoaded) {
                     movement_armed = true;
+                    discard_post_load_movement = true;
                     ESP_LOGI(
                         TAG,
                         "%s movement armed after client world load; "
@@ -1246,7 +1276,20 @@ bool HandleLogin(const int fd, const std::int32_t protocol)
                 // while its movement model is still owned by the paused bot.
                 continue;
             }
-            if (FilterAutomaticServerbound(packet_id)) {
+            if (!automatic_reply && discard_post_load_movement &&
+                IsMovementPacket(packet_id)) {
+                discard_post_load_movement = false;
+                ++discarded_startup_packets;
+                ESP_LOGI(TAG,
+                         "%s discarded post-load takeover position packet",
+                         s_client_username);
+                // Vanilla repeats the downstream-only initialization teleport
+                // immediately after Player Loaded. Upstream never issued that
+                // teleport, so forwarding its airborne flag would make Grim
+                // compare a bootstrap response with the grounded bot state.
+                continue;
+            }
+            if (!automatic_reply && FilterAutomaticServerbound(packet_id)) {
                 continue;
             }
             upstream = s_upstream;
@@ -1509,6 +1552,55 @@ void OnUpstreamFrame(mc::MinecraftConnection* connection,
     (void)phase;
     (void)frame;
     (void)compression_threshold;
+#endif
+}
+
+bool ForwardAutomaticClientbound(
+    mc::MinecraftConnection* connection, const std::int32_t packet_id,
+    const Frame& payload) noexcept
+{
+#ifdef CONFIG_MC_TAKEOVER_ENABLE
+    try {
+        if (packet_id != kPlayClientboundKeepAlive &&
+            packet_id != kPlayClientboundPing) {
+            return false;
+        }
+
+        int client_fd = -1;
+        std::uint32_t generation = 0;
+        std::int32_t threshold = -1;
+        {
+            Lock lock;
+            if (connection == nullptr || connection != s_upstream ||
+                s_controlled_connection.load(std::memory_order_acquire) !=
+                    connection ||
+                !s_control_active.load(std::memory_order_acquire) ||
+                s_client_fd < 0 || !s_client_in_play || s_replaying) {
+                return false;
+            }
+            client_fd = s_client_fd;
+            generation = s_session_generation;
+            threshold = s_compression_threshold;
+        }
+
+        Frame frame;
+        if (!BuildPacketFrame(threshold, packet_id, payload, &frame))
+            return false;
+        if (EnqueueClientboundFrame(client_fd, generation, frame))
+            return true;
+
+        FailClientboundSession(
+            client_fd, generation,
+            "clientbound automatic packet queue stalled");
+        return false;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void)connection;
+    (void)packet_id;
+    (void)payload;
+    return false;
 #endif
 }
 

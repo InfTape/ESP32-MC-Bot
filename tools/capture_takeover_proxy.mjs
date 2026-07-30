@@ -10,6 +10,7 @@ function argument(name, fallback) {
 }
 
 const listenPort = Number(argument('--listen', '25566'))
+const targetHost = argument('--target-host', '127.0.0.1')
 const targetPort = Number(argument('--target', '25567'))
 const outputDirectory = path.resolve(argument('--out', 'captures'))
 fs.mkdirSync(outputDirectory, { recursive: true })
@@ -38,7 +39,7 @@ const server = net.createServer(client => {
   const proxyToClient = fs.createWriteStream(`${prefix}-proxy-to-client.bin`)
   const events = fs.createWriteStream(`${prefix}-segments.jsonl`)
   const upstream = net.createConnection({
-    host: '127.0.0.1',
+    host: targetHost,
     port: targetPort
   })
 
@@ -50,7 +51,7 @@ const server = net.createServer(client => {
     event: 'connect',
     session,
     peer: `${client.remoteAddress}:${client.remotePort}`,
-    target: `127.0.0.1:${targetPort}`
+    target: `${targetHost}:${targetPort}`
   })
 
   function close(reason, error) {
@@ -122,7 +123,7 @@ server.listen(listenPort, '0.0.0.0', () => {
   console.log(JSON.stringify({
     event: 'listening',
     listen: `0.0.0.0:${listenPort}`,
-    target: `127.0.0.1:${targetPort}`,
+    target: `${targetHost}:${targetPort}`,
     outputDirectory
   }))
 })

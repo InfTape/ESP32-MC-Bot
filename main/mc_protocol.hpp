@@ -200,7 +200,8 @@ public:
     };
 
     /// 在发送互斥锁内停止 Bot 业务写入并取得同一时刻的权威姿态。
-    /// 协议自动包（KeepAlive，以及真人确认接管前的服务端传送）仍由固件处理。
+    /// 真人确认本地初始化传送前，Play 自动包仍由固件处理；确认后连同
+    /// KeepAlive/Ping 一起交给真人，确保上游始终只有一个有序写者。
     bool AcquireTakeoverControl(PlayerPose* pose);
 
     /// 发送中立输入并把唯一上游写者交还给 Bot。
@@ -221,6 +222,7 @@ public:
     std::uint64_t ReceivedWireBytes() const { return received_wire_bytes_; }
     std::uint64_t KeepAliveCount()    const { return keepalive_count_; }
     std::uint64_t PingCount()         const { return ping_count_; }
+    std::string   GetRankText() const;
 
 private:
     std::int32_t ReceiveSocketVarInt(const volatile bool& running);
@@ -250,6 +252,9 @@ private:
     std::uint64_t received_wire_bytes_   = 0;
     std::uint64_t ping_count_            = 0;
     std::uint64_t keepalive_count_       = 0;
+    // 与参考 Mineflayer 的 rank 一致：记录最近 title/subtitle，读取时副标题优先。
+    std::string   latest_title_;
+    std::string   latest_subtitle_;
     // 自身跟踪状态（读写均在 send_mutex_ 内：mc_afk 任务传送纠偏 vs 移动任务步进）
     double        x_ = 0.0, y_ = 0.0, z_ = 0.0;
     float         yaw_ = 0.0F, pitch_ = 0.0F;

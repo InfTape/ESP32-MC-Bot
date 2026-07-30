@@ -31,6 +31,7 @@ struct Status {
     std::uint64_t rx_bytes;
     std::uint64_t keepalives;
     std::uint64_t pings;
+    std::string   rank;
 };
 
 void Init();

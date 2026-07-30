@@ -90,13 +90,24 @@ class TakeoverProxyTest(unittest.TestCase):
 
     def test_bot_and_client_do_not_duplicate_automatic_packets(self) -> None:
         self.assertIn("FilterAutomaticServerbound", PROXY)
-        for packet in (
-            "kPlayServerboundChunkBatchAck",
-            "kPlayServerboundKeepAlive",
-            "kPlayServerboundPlayerLoaded",
-            "kPlayServerboundPong",
-        ):
+        for packet in ("kPlayServerboundChunkBatchAck",
+                       "kPlayServerboundPlayerLoaded"):
             self.assertIn(packet, PROXY)
+        automatic_filter = PROXY[
+            PROXY.index("bool FilterAutomaticServerbound") :
+            PROXY.index("bool IsClientAutomaticReply")
+        ]
+        self.assertNotIn("kPlayServerboundKeepAlive", automatic_filter)
+        self.assertNotIn("kPlayServerboundPong", automatic_filter)
+        self.assertIn("bool ForwardAutomaticClientbound", PROXY)
+        self.assertIn("ForwardAutomaticClientbound(", PROTOCOL)
+        clientbound_router = PROXY[
+            PROXY.index("bool ForwardAutomaticClientbound") :
+            PROXY.index("bool ClientConfirmsTeleport")
+        ]
+        self.assertIn("kPlayClientboundKeepAlive", clientbound_router)
+        self.assertIn("kPlayClientboundPing", clientbound_router)
+        self.assertIn("EnqueueClientboundFrame", clientbound_router)
         self.assertIn("takeover_control_active_.load", PROTOCOL)
         self.assertIn("ClientConfirmsTeleport(this)", PROTOCOL)
         self.assertNotIn(
@@ -132,6 +143,29 @@ class TakeoverProxyTest(unittest.TestCase):
             play.index("movement_armed = true"),
             play.index("ForwardTakeoverPacket(packet_id, payload)"),
         )
+        self.assertIn("discard_post_load_movement = true", play)
+        self.assertIn("IsMovementPacket(packet_id)", play)
+        self.assertLess(
+            play.index("IsMovementPacket(packet_id)"),
+            play.index("ForwardTakeoverPacket(packet_id, payload)"),
+        )
+
+    def test_automatic_replies_bypass_world_load_movement_gate(self) -> None:
+        play = PROXY[
+            PROXY.index("SetStage(fd, SessionStage::Play)") :
+            PROXY.index("void ConfigureClientSocket")
+        ]
+        automatic = play.index(
+            "const bool automatic_reply = IsClientAutomaticReply(packet_id)"
+        )
+        movement_gate = play.index(
+            "if (!automatic_reply && !movement_armed"
+        )
+        filtered = play.index(
+            "if (!automatic_reply && FilterAutomaticServerbound(packet_id))"
+        )
+        self.assertLess(automatic, movement_gate)
+        self.assertLess(movement_gate, filtered)
 
     def test_live_world_frames_use_a_bounded_sender_queue(self) -> None:
         upstream = PROXY[
