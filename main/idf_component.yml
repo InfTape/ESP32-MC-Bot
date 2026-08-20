@@ -1,0 +1,10 @@
+## IDF 组件管理清单
+## zlib 由 Espressif 官方组件仓库提供，idf.py build 时自动下载
+
+dependencies:
+  ## 最低 ESP-IDF 版本
+  idf: ">=5.2"
+  ## zlib 压缩库（Espressif 移植版，API 与标准 zlib 完全兼容）
+  ## 如果组件名有误，运行：idf.py add-dependency "espressif/zlib"
+  espressif/zlib:
+    version: ">=1.3.0"

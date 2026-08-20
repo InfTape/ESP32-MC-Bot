@@ -1,0 +1,36 @@
+# ── sdkconfig.defaults.qemu ────────────────────────────────────────────────────
+# QEMU 仿真覆盖层（叠加于 sdkconfig.defaults 之上）
+# 构建命令：
+#   idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.qemu" \
+#          set-target esp32s3 build
+
+# ── QEMU：禁用 PSRAM（未仿真）────────────────────────────────────────────────
+CONFIG_SPIRAM=n
+
+# ── QEMU：OpenEth 虚拟以太网 ──────────────────────────────────────────────────
+CONFIG_ETH_USE_OPENETH=y
+CONFIG_ETH_OPENETH_DMA_RX_BUFFER_NUM=4
+CONFIG_ETH_OPENETH_DMA_TX_BUFFER_NUM=4
+
+# ── QEMU：禁用 Wi-Fi，改用 OpenEth ────────────────────────────────────────────
+CONFIG_MC_USE_WIFI=n
+
+# ── QEMU：帧缓冲上限（无 PSRAM，256 KB 处理大区块包）────────────────
+CONFIG_MC_MAX_FRAME_LENGTH=1048576
+
+
+# ── QEMU：Minecraft 服务器地址（QEMU user-mode NAT 网关 = 宿主机）────────────
+CONFIG_MC_HOST="3c3u.org"
+CONFIG_MC_PORT=25565
+CONFIG_MC_USERNAME="bot1"
+CONFIG_MC_AUTHME_PASSWORD=""
+
+
+# ── QEMU：关闭不必要的硬件外设 ───────────────────────────────────────────────
+CONFIG_PARTITION_TABLE_CUSTOM=n
+CONFIG_PARTITION_TABLE_SINGLE_APP=y
+
+# ── 资源监测统计 ─────────────────────────────────────────────────────────────
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y

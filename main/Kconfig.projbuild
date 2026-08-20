@@ -1,0 +1,100 @@
+menu "Minecraft AFK 配置"
+
+    config MC_HOST
+        string "Minecraft 服务器主机名 / IP"
+        default "10.0.2.2"
+        help
+            Minecraft 服务器的主机名或 IP 地址。
+            在 QEMU user-mode 网络中，宿主机固定在 10.0.2.2。
+
+    config MC_PORT
+        int "Minecraft 服务器端口"
+        default 25565
+        range 1 65535
+        help
+            Minecraft 服务器的 TCP 端口。
+
+    config MC_USERNAME
+        string "离线模式用户名"
+        default "ESP32AFK"
+        help
+            离线模式（online-mode=false）的玩家用户名，1-16 个字节。
+
+    config MC_AUTHME_PASSWORD
+        string "AuthMe 登录密码 (/login 指令)"
+        default ""
+        help
+            如果服务器安装了 AuthMe 等登录插件，请填写登录密码。
+            进服后单片机会自动发送 "/login <密码>"。
+            留空表示不需要发指令登录。
+
+
+    config MC_MAX_FRAME_LENGTH
+        int "压缩帧最大长度（字节）"
+        default 1048576
+        help
+            单个 Minecraft 压缩帧允许的最大字节数。
+            带 8 MB PSRAM（N16R8 实体板）：1048576（1 MB）。
+            QEMU 仿真 / 无 PSRAM：65536（64 KB）。
+            超出此长度的帧将被丢弃并报错。
+
+    config MC_USE_WIFI
+        bool "使用 Wi-Fi 联网（实体板）"
+        default y
+        help
+            启用时通过 Wi-Fi STA 模式联网（实体 ESP32-S3）。
+            禁用时通过 OpenEth 虚拟以太网联网（QEMU 仿真）。
+
+    if MC_USE_WIFI
+
+        config MC_WIFI_SSID
+            string "Wi-Fi SSID"
+            default "MySSID"
+            help
+                要连接的 Wi-Fi 网络名称。
+
+        config MC_WIFI_PASSWORD
+            string "Wi-Fi 密码"
+            default ""
+            help
+                Wi-Fi 网络密码（留空表示开放网络）。
+
+    endif # MC_USE_WIFI
+
+    config MC_HTTP_ENABLE
+        bool "启用 LAN HTTP 控制接口"
+        default y
+        help
+            在局域网内启动一个小型 HTTP 服务器（esp_http_server），
+            提供网页控制台（GET /）与 REST 接口：
+            GET /status、POST /say、POST /cmd、POST /reconnect。
+            局域网内浏览器打开 http://<设备IP>/ 即可控制。
+
+    if MC_HTTP_ENABLE
+
+        config MC_HTTP_PORT
+            int "HTTP 端口"
+            default 80
+            range 1 65535
+
+        config MC_LOG_BUFFER_SIZE
+            int "网页日志环形缓冲区大小（字节）"
+            default 16384
+            range 2048 65536
+            help
+                esp_log 输出的网页副本缓冲。有 PSRAM 时分配在 PSRAM
+                （零内部内存开销），否则占用内部堆。
+                网页控制台的「设备日志」面板经 GET /log 增量拉取。
+
+        config MC_HTTP_TOKEN
+            string "HTTP 访问令牌（留空 = 不鉴权）"
+            default ""
+            help
+                设置后，除网页本身外的所有接口都要求
+                Authorization: Bearer <令牌> 请求头，
+                或 ?token=<令牌> 查询参数。
+                仅在需要把端口暴露到局域网之外时才有必要设置。
+
+    endif # MC_HTTP_ENABLE
+
+endmenu
