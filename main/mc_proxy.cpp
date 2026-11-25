@@ -3,6 +3,7 @@
 #if CONFIG_MC_PROXY_ENABLE
 
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -74,9 +75,10 @@ constexpr int kStartConfiguration = 116;
 constexpr int kTransfer = 127;
 
 struct FrameData {
-    explicit FrameData(const std::size_t length)
+    explicit FrameData(const std::size_t length, const bool is_bundle_delimiter = false)
         : data(static_cast<uint8_t*>(heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))),
-          size(length)
+          size(length),
+          bundle_delimiter(is_bundle_delimiter)
     {
         if (!data) throw std::bad_alloc();
     }
@@ -85,15 +87,16 @@ struct FrameData {
     FrameData& operator=(const FrameData&) = delete;
     uint8_t* const data;
     const std::size_t size;
+    const bool bundle_delimiter;
 };
 
 using Frame = std::shared_ptr<const FrameData>;
 
-Frame SaveFrame(const Bytes& body, bool wire)
+Frame SaveFrame(const Bytes& body, bool wire, bool bundle_delimiter = false)
 {
     Bytes length;
     if (wire) AppendVarInt(length, static_cast<int32_t>(body.size()));
-    auto frame = std::make_shared<FrameData>(length.size() + body.size());
+    auto frame = std::make_shared<FrameData>(length.size() + body.size(), bundle_delimiter);
     if (!length.empty()) std::memcpy(frame->data, length.data(), length.size());
     std::memcpy(frame->data + length.size(), body.data(), body.size());
     return frame;
@@ -128,6 +131,48 @@ struct Header {
     Bytes payload_prefix;
 };
 
+class PrefixInflater {
+public:
+    ~PrefixInflater()
+    {
+        if (initialized_) inflateEnd(&stream_);
+    }
+
+    std::size_t InflatePrefix(const uint8_t* input, const std::size_t input_size,
+                              uint8_t* output, const std::size_t output_size)
+    {
+        std::lock_guard guard(mutex_);
+        if (!initialized_) {
+            stream_ = {};
+            if (inflateInit(&stream_) != Z_OK)
+                throw std::runtime_error("proxy inflate initialization failed");
+            initialized_ = true;
+        } else if (inflateReset(&stream_) != Z_OK) {
+            inflateEnd(&stream_);
+            initialized_ = false;
+            stream_ = {};
+            if (inflateInit(&stream_) != Z_OK)
+                throw std::runtime_error("proxy inflate initialization failed");
+            initialized_ = true;
+        }
+        stream_.next_in = const_cast<uint8_t*>(input);
+        stream_.avail_in = static_cast<uInt>(input_size);
+        stream_.next_out = output;
+        stream_.avail_out = static_cast<uInt>(output_size);
+        const int result = inflate(&stream_, Z_NO_FLUSH);
+        if (result != Z_OK && result != Z_STREAM_END)
+            throw std::runtime_error("invalid compressed packet prefix");
+        return stream_.total_out;
+    }
+
+private:
+    std::mutex mutex_;
+    z_stream stream_{};
+    bool initialized_ = false;
+};
+
+PrefixInflater s_peek_inflater;
+
 Header Peek(const Bytes& body, const int compression)
 {
     constexpr std::size_t limit = 16;
@@ -138,19 +183,9 @@ Header Peek(const Bytes& body, const int compression)
     if (plain_length == 0) {
         prefix = mc::CopyPayload(body, offset, std::min(limit, body.size() - offset));
     } else {
-        z_stream stream{};
-        if (inflateInit(&stream) != Z_OK)
-            throw std::runtime_error("proxy inflate initialization failed");
         std::array<uint8_t, limit> buffer{};
-        stream.next_in = const_cast<uint8_t*>(body.data() + offset);
-        stream.avail_in = body.size() - offset;
-        stream.next_out = buffer.data();
-        stream.avail_out = buffer.size();
-        const int result = inflate(&stream, Z_NO_FLUSH);
-        const auto produced = stream.total_out;
-        inflateEnd(&stream);
-        if (result != Z_OK && result != Z_STREAM_END)
-            throw std::runtime_error("invalid compressed packet prefix");
+        const auto produced = s_peek_inflater.InflatePrefix(
+            body.data() + offset, body.size() - offset, buffer.data(), buffer.size());
         prefix.assign(buffer.begin(), buffer.begin() + produced);
     }
     offset = 0;
@@ -205,11 +240,13 @@ enum class ClientPhase { None, Login, Replay, Play };
 struct Session {
     std::mutex mutex;
     std::atomic_bool controls{false};
+    std::atomic_bool active{false};
     bool bot_connected = false;
     bool config_finished = false;
     bool replay_valid = true;
     bool has_position = false;
     bool in_bundle = false;
+    bool delivering_bundle = false;
     int32_t center_x = 0, center_z = 0;
     int compression = -1;
     Frame login;
@@ -225,6 +262,7 @@ struct Session {
     uint32_t client = 0;
     uint32_t next_client = 0;
     std::deque<Frame> replay;
+    BufferedFrames priority_output;
     BufferedFrames output;
     BufferedFrames input;
     std::deque<PendingReply> pending_replies;
@@ -235,7 +273,10 @@ struct Session {
         phase = ClientPhase::None;
         client = 0;
         controls.store(false);
+        active.store(false);
+        delivering_bundle = false;
         replay.clear();
+        priority_output.Clear();
         output.Clear();
         input.Clear();
         mc_proxy_latency::ClearPending();
@@ -253,6 +294,7 @@ struct Session {
         respawn.reset();
         has_position = false;
         in_bundle = false;
+        delivering_bundle = false;
         chunks.clear();
         world_bytes = 0;
         play_state.clear();
@@ -469,15 +511,24 @@ struct Reservation {
         std::lock_guard lock(s.mutex);
         if (s.client != id || s.ReplayUnavailable()) return false;
         s.phase = ClientPhase::Replay;
+        s.active.store(true);
         return true;
     }
     Frame TakeOutput() const
     {
         std::lock_guard lock(s.mutex);
         if (s.client != id) return {};
-        if (s.replay.empty()) return s.output.Pop();
-        Frame frame = std::move(s.replay.front());
-        s.replay.pop_front();
+        if (!s.replay.empty()) {
+            Frame frame = std::move(s.replay.front());
+            s.replay.pop_front();
+            return frame;
+        }
+        if (!s.delivering_bundle) {
+            if (Frame urgent = s.priority_output.Pop()) return urgent;
+        }
+        Frame frame = s.output.Pop();
+        if (frame && frame->bundle_delimiter)
+            s.delivering_bundle = !s.delivering_bundle;
         return frame;
     }
     bool Submit(const Bytes& packet) const
@@ -653,7 +704,7 @@ void Relay(int fd, int compression, const Reservation& reservation)
         FD_ZERO(&write_set);
         FD_SET(fd, &read_set);
         if (outgoing) FD_SET(fd, &write_set);
-        timeval timeout{0, 25000};
+        timeval timeout{0, 2000};
         const int ready = select(fd + 1, &read_set, &write_set, nullptr, &timeout);
         if (ready < 0 && errno != EINTR) return;
         if (ready > 0 && FD_ISSET(fd, &write_set)) {
@@ -775,6 +826,8 @@ void Listen(void* arg)
             continue;
         }
         if (remote.sin_addr.s_addr != allowed) continue;
+        int nodelay = 1;
+        setsockopt(client.fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         try {
             HandleClient(client.fd);
         } catch (const std::exception& error) {
@@ -813,7 +866,7 @@ void Start(const std::string& device_ip)
         return;
     }
     auto* args = new (std::nothrow) ListenerArgs{fd, allowed.s_addr};
-    if (!args || xTaskCreate(Listen, "mc_proxy", 6144, args, 4, nullptr) != pdPASS) {
+    if (!args || xTaskCreate(Listen, "mc_proxy", 6144, args, 5, nullptr) != pdPASS) {
         delete args;
         close(fd);
         ESP_LOGE(kTag, "Unable to start proxy task");
@@ -855,11 +908,18 @@ void FrameDropped()
     s.replay_valid = false;
 }
 
-bool ObserveFrame(Stage stage, int32_t compression, const Bytes& frame, int64_t arrived_us)
+ObservedFrame ObserveFrame(Stage stage, int32_t compression, const Bytes& frame, int64_t arrived_us)
 {
+    ObservedFrame observed{};
     try {
         const Header header = Peek(frame, compression);
         const int id = header.id;
+        observed.packet_id = id;
+        if (stage == Stage::Play && id == kChunk && header.payload_prefix.size() >= 8) {
+            observed.chunk_x = ReadInt32(header.payload_prefix, 0);
+            observed.chunk_z = ReadInt32(header.payload_prefix, 4);
+            observed.has_chunk_coords = true;
+        }
         if (stage == Stage::Play && id == kChunk)
             mc_proxy_transport::RecordChunk(frame.size(), arrived_us);
         if (stage == Stage::Play && id == kPingResult && header.payload_prefix.size() == 8)
@@ -869,7 +929,7 @@ bool ObserveFrame(Stage stage, int32_t compression, const Bytes& frame, int64_t 
         if (stage == Stage::Login) {
             if (id == kLoginSuccess && frame.size() <= kBootstrapPacketBytes)
                 s.login = SaveFrame(frame, true);
-            return false;
+            return observed;
         }
         if (stage == Stage::Configuration) {
             if (id == kConfigFinish) {
@@ -886,14 +946,14 @@ bool ObserveFrame(Stage stage, int32_t compression, const Bytes& frame, int64_t 
                     s.configuration.push_back(std::move(saved));
                 }
             }
-            return false;
+            return observed;
         }
 
         if (id == kStartConfiguration || id == kTransfer) {
             s.DropClient(false);
             s.ClearConfig();
             s.replay_valid = id == kStartConfiguration;
-            return false;
+            return observed;
         }
         if (id == 0) s.in_bundle = !s.in_bundle;
 
@@ -931,15 +991,21 @@ bool ObserveFrame(Stage stage, int32_t compression, const Bytes& frame, int64_t 
             ESP_LOGW(kTag, "Minecraft client has too many unanswered server packets");
             s.DropClient();
         }
-        if (!cache_chunk && !cache_state && (!is_live || s.phase != ClientPhase::Play)) return false;
-        Frame saved = SaveFrame(frame, true);
+        if (!cache_chunk && !cache_state && (!is_live || s.phase != ClientPhase::Play)) return observed;
+        Frame saved = SaveFrame(frame, true, id == 0);
         if (cache_chunk) {
             s.SaveChunk(ReadInt32(header.payload_prefix, 0), ReadInt32(header.payload_prefix, 4), saved);
         } else if (cache_state) {
             s.SavePlayState(id, key, saved);
         }
         if (s.phase == ClientPhase::Play && is_live) {
-            if (!s.output.Push(saved, kRelayBytes, 192)) {
+            const bool urgent = id == kPingResult && !s.in_bundle;
+            const bool pushed = urgent
+                ? (saved->size <= kRelayBytes - s.output.bytes &&
+                   s.priority_output.Push(saved, kRelayBytes - s.output.bytes, 32))
+                : (saved->size <= kRelayBytes - s.priority_output.bytes &&
+                   s.output.Push(saved, kRelayBytes - s.priority_output.bytes, 192));
+            if (!pushed) {
                 ESP_LOGW(kTag, "Slow Minecraft client exceeded relay queue");
                 s.DropClient();
             } else if (needs_reply) {
@@ -947,14 +1013,15 @@ bool ObserveFrame(Stage stage, int32_t compression, const Bytes& frame, int64_t 
                 s.pending_replies.push_back(id == kPing
                     ? PendingReply{ReplyKind::Pong, ReadInt32(header.payload_prefix, 0)}
                     : PendingReply{ReplyKind::Teleport, ReadVarInt(header.payload_prefix, offset)});
-                return true;
+                observed.proxy_reply = true;
+                return observed;
             }
         }
     } catch (const std::exception& error) {
         ESP_LOGW(kTag, "Packet replay invalidated: %s", error.what());
         FrameDropped();
     }
-    return false;
+    return observed;
 }
 
 void TrackPosition(double x, double z)
@@ -971,6 +1038,19 @@ void TrackPosition(double x, double z)
 bool ClientControls()
 {
     return s.controls.load();
+}
+
+bool ClientActive()
+{
+    return s.active.load();
+}
+
+float DesiredChunksPerTick()
+{
+    std::lock_guard lock(s.mutex);
+    if (s.output.bytes >= 192 * 1024) return 0.2F;
+    if (s.output.bytes >= 64 * 1024) return 0.5F;
+    return 1.0F;
 }
 
 bool ReplayRequested()

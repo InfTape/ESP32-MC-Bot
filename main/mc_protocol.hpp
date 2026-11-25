@@ -58,7 +58,7 @@ public:
 
     /// 发送全部字节（循环直到完成）
     void SendAll(const Bytes& bytes);
-    bool WaitReadable();
+    bool WaitReadable(int timeout_us = 25000);
 #if CONFIG_MC_PROXY_ENABLE
     void TrackProxyTransport();
     std::uint32_t NextSendSequence() const { return next_send_sequence_; }
@@ -68,7 +68,8 @@ public:
     bool ReceiveByte(std::uint8_t& byte, const volatile bool& running);
 
     /// 精确接收 length 字节；running=false 时抛出 runtime_error
-    void ReceiveExact(Bytes& output, std::size_t length, const volatile bool& running);
+    void ReceiveExact(Bytes& output, std::size_t length, const volatile bool& running,
+                      void (*on_idle)(void*) = nullptr, void* ctx = nullptr);
 
     /// 精确读取并丢弃 length 字节（堆装不下的超大帧，保连接不崩）
     void DiscardExact(std::size_t length, const volatile bool& running);
@@ -213,12 +214,18 @@ private:
     void          CheckBotControl() const;
 #if CONFIG_MC_PROXY_ENABLE
     void          ServiceProxy();
+    void          PumpClientPackets();
+    static void   PumpClientPacketsThunk(void* ctx);
     void          SendProxyFallbackReplies();
     void          ForwardClientPacket(const Bytes& packet);
     bool          proxy_reply_ = false;
 #endif
 
-
+    bool          ShouldInflatePacket(std::int32_t pid, bool has_chunk_coords,
+                                      std::int32_t cx, std::int32_t cz) const;
+    bool          PeekCompressedHeader(const Bytes& frame, std::size_t off,
+                                       std::int32_t* pid, bool* has_chunk_coords,
+                                       std::int32_t* cx, std::int32_t* cz);
 
     void HandleLogin        (std::int32_t pid, const Bytes& pkt, std::size_t off);
     void HandleConfiguration(std::int32_t pid, const Bytes& pkt, std::size_t off);
@@ -227,8 +234,6 @@ private:
     bool HandleInventoryPacket(std::int32_t pid, const Bytes& pkt, std::size_t off);
     void StoreInvSlot(std::int32_t slot, std::int32_t item_id, std::int32_t count);
     void ParseChunkPacket(const Bytes& pkt, std::size_t off);
-    Bytes TryInflateWantedChunk(const Bytes& frame, std::size_t off,
-                                std::int32_t uncomp_len);
     bool CurrentChunk(std::int32_t* cx, std::int32_t* cz) const;
 
     enum class State { Login, Configuration, Play };
@@ -272,6 +277,7 @@ private:
         Bytes        data;          // sections 原始缓冲（调色板按需解码）
     };
     ChunkCache chunk_;
+    void*      peek_stream_            = nullptr;
     // 递归锁：串行化各任务的 socket 写入与位置状态读写
     //（StepMove 等在锁内更新位置后调用 SendPacket 再次进锁）
     SemaphoreHandle_t send_mutex_        = nullptr;

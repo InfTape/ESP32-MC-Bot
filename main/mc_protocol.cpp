@@ -9,6 +9,7 @@
 // ── lwIP BSD 兼容头文件 ───────────────────────────────────────────────────────
 #include <sys/socket.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 // errno 通过 <cerrno> 引入（见下方 C++ 头文件区）
@@ -293,6 +294,9 @@ void TcpSocket::Connect(const std::string& host, const std::uint16_t port)
     if (socket_ < 0)
         throw std::runtime_error("could not connect to " + host + ':' + port_str);
 
+    int nodelay = 1;
+    setsockopt(socket_, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
     // 接收超时 1 秒，使 ReceiveByte 能定期检查 running 标志
     timeval tv{};
     tv.tv_sec  = 1;
@@ -326,12 +330,12 @@ void TcpSocket::SendAll(const Bytes& bytes)
     }
 }
 
-bool TcpSocket::WaitReadable()
+bool TcpSocket::WaitReadable(const int timeout_us)
 {
     fd_set readable;
     FD_ZERO(&readable);
     FD_SET(socket_, &readable);
-    timeval timeout{0, 25000};
+    timeval timeout{timeout_us / 1000000, timeout_us % 1000000};
     const int ready = select(socket_ + 1, &readable, nullptr, nullptr, &timeout);
     if (ready < 0 && errno != EINTR)
         throw std::runtime_error("upstream select failed");
@@ -351,22 +355,50 @@ bool TcpSocket::ReceiveByte(std::uint8_t& byte, const volatile bool& running)
 }
 
 void TcpSocket::ReceiveExact(Bytes& output, const std::size_t length,
-                             const volatile bool& running)
+                             const volatile bool& running,
+                             void (*on_idle)(void*), void* ctx)
 {
     output.resize(length);
     std::size_t received = 0;
-    while (received < length && running) {
-        const std::size_t rem = length - received;
-        const int chunk = static_cast<int>(
-            rem > static_cast<std::size_t>(std::numeric_limits<int>::max())
-                ? std::numeric_limits<int>::max() : rem);
-        const int n = recv(socket_,
-                           reinterpret_cast<char*>(output.data() + received),
-                           chunk, 0);
-        if (n > 0) { received += static_cast<std::size_t>(n); continue; }
-        if (n == 0) throw std::runtime_error("server closed the connection");
-        if (IsTimeout()) continue;
-        throw std::runtime_error("socket recv failed");
+    if (on_idle == nullptr) {
+        while (received < length && running) {
+            const std::size_t rem = length - received;
+            const int chunk = static_cast<int>(
+                rem > static_cast<std::size_t>(std::numeric_limits<int>::max())
+                    ? std::numeric_limits<int>::max() : rem);
+            const int n = recv(socket_,
+                               reinterpret_cast<char*>(output.data() + received),
+                               chunk, 0);
+            if (n > 0) { received += static_cast<std::size_t>(n); continue; }
+            if (n == 0) throw std::runtime_error("server closed the connection");
+            if (IsTimeout()) continue;
+            throw std::runtime_error("socket recv failed");
+        }
+    } else {
+        std::int64_t idle_since = 0;
+        while (received < length && running) {
+            const std::size_t rem = length - received;
+            const int chunk = static_cast<int>(
+                rem > static_cast<std::size_t>(std::numeric_limits<int>::max())
+                    ? std::numeric_limits<int>::max() : rem);
+            const int n = recv(socket_,
+                               reinterpret_cast<char*>(output.data() + received),
+                               chunk, MSG_DONTWAIT);
+            if (n > 0) {
+                received += static_cast<std::size_t>(n);
+                idle_since = 0;
+                continue;
+            }
+            if (n == 0) throw std::runtime_error("server closed the connection");
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+                throw std::runtime_error("socket recv failed");
+            const std::int64_t now = esp_timer_get_time();
+            if (idle_since == 0) idle_since = now;
+            else if (now - idle_since >= 15000000LL)
+                throw std::runtime_error("socket recv timed out mid-frame");
+            on_idle(ctx);
+            (void)WaitReadable(2000);
+        }
     }
     if (received != length)
         throw std::runtime_error("receive interrupted before completion");
@@ -445,6 +477,11 @@ MinecraftConnection::~MinecraftConnection()
 #if CONFIG_MC_PROXY_ENABLE
     if (proxy_enabled_) mc_proxy::UpstreamEnded();
 #endif
+    if (peek_stream_ != nullptr) {
+        auto* zs = static_cast<z_stream*>(peek_stream_);
+        inflateEnd(zs);
+        delete zs;
+    }
     if (send_mutex_ != nullptr)
         vSemaphoreDelete(send_mutex_);
 }
@@ -525,7 +562,8 @@ void MinecraftConnection::Run(const volatile bool& running)
 #if CONFIG_MC_PROXY_ENABLE
         if (proxy_enabled_) {
             ServiceProxy();
-            if (!socket_.WaitReadable()) continue;
+            const int wait_us = mc_proxy::ClientActive() ? 2000 : 25000;
+            if (!socket_.WaitReadable(wait_us)) continue;
         }
 #endif
         const Bytes packet = ReceivePacket(running);
@@ -551,12 +589,22 @@ void MinecraftConnection::ServiceProxy()
         if (state_ == State::Play && has_position_)
             mc_proxy::BeginPlay({x_, y_, z_, yaw_, pitch_});
     }
+    PumpClientPackets();
+}
+
+void MinecraftConnection::PumpClientPackets()
+{
     Bytes packet;
-    for (int n = 0; n < 12 && mc_proxy::NextClientPacket(packet); ++n) {
+    for (int n = 0; n < 32 && mc_proxy::NextClientPacket(packet); ++n) {
         const MutexGuard guard(send_mutex_);
         if (state_ == State::Play && UnderPlayerControl())
             ForwardClientPacket(packet);
     }
+}
+
+void MinecraftConnection::PumpClientPacketsThunk(void* ctx)
+{
+    static_cast<MinecraftConnection*>(ctx)->PumpClientPackets();
 }
 
 void MinecraftConnection::SendProxyFallbackReplies()
@@ -689,10 +737,104 @@ std::int32_t MinecraftConnection::ReceiveSocketVarInt(const volatile bool& runni
     throw std::runtime_error("frame length VarInt too large");
 }
 
+bool MinecraftConnection::ShouldInflatePacket(const std::int32_t pid,
+                                              const bool has_chunk_coords,
+                                              const std::int32_t cx,
+                                              const std::int32_t cz) const
+{
+    if (state_ == State::Login) return true;
+    if (state_ == State::Configuration) {
+        using namespace PacketId::ConfigurationClientbound;
+        return pid == Disconnect || pid == Finish || pid == KeepAlive ||
+               pid == Ping || pid == SelectKnownPacks;
+    }
+    using namespace PacketId::PlayClientbound;
+    if (pid == LevelChunkWithLight) {
+        if (UnderPlayerControl() || !has_chunk_coords) return false;
+        std::int32_t my_cx = 0, my_cz = 0;
+        return CurrentChunk(&my_cx, &my_cz) && cx == my_cx && cz == my_cz;
+    }
+    switch (pid) {
+    case AddEntity:
+    case ChunkBatchFinished:
+    case ContainerSetContent:
+    case ContainerSetSlot:
+    case Disconnect:
+    case EntityPositionSync:
+    case KeepAlive:
+    case Login:
+    case MoveEntityPos:
+    case MoveEntityPosRot:
+    case MoveEntityRot:
+    case Ping:
+    case PlayerPosition:
+    case RemoveEntities:
+    case RotateHead:
+    case SetHeldSlot:
+    case SetPlayerInventory:
+    case SetTitleSubtitle:
+    case SetTitleText:
+    case StartConfiguration:
+    case TeleportEntity:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool MinecraftConnection::PeekCompressedHeader(const Bytes& frame, const std::size_t off,
+                                               std::int32_t* pid, bool* has_chunk_coords,
+                                               std::int32_t* cx, std::int32_t* cz)
+{
+    auto* zs = static_cast<z_stream*>(peek_stream_);
+    if (zs == nullptr) {
+        zs = new (std::nothrow) z_stream{};
+        if (zs == nullptr) return false;
+        if (inflateInit(zs) != Z_OK) {
+            delete zs;
+            return false;
+        }
+        peek_stream_ = zs;
+    } else if (inflateReset(zs) != Z_OK) {
+        inflateEnd(zs);
+        *zs = {};
+        if (inflateInit(zs) != Z_OK) {
+            delete zs;
+            peek_stream_ = nullptr;
+            return false;
+        }
+    }
+    std::uint8_t head[16] = {};
+    zs->next_in = const_cast<Bytef*>(frame.data() + off);
+    zs->avail_in = static_cast<uInt>(frame.size() - off);
+    zs->next_out = head;
+    zs->avail_out = sizeof(head);
+    const int zret = inflate(zs, Z_NO_FLUSH);
+    const std::size_t peeked = sizeof(head) - zs->avail_out;
+    if ((zret != Z_OK && zret != Z_STREAM_END) || peeked == 0) return false;
+
+    Bytes peek(head, head + peeked);
+    std::size_t po = 0;
+    try {
+        *pid = ReadVarInt(peek, po);
+        *has_chunk_coords = false;
+        if (*pid == PacketId::PlayClientbound::LevelChunkWithLight && peek.size() - po >= 8) {
+            *cx = ReadInt32(peek, po);
+            *cz = ReadInt32(peek, po + 4);
+            *has_chunk_coords = true;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
 {
 #if CONFIG_MC_PROXY_ENABLE
     proxy_reply_ = false;
+    mc_proxy::ObservedFrame observed{};
+    const bool has_observed = proxy_enabled_;
 #endif
     const std::int32_t frame_len = ReceiveSocketVarInt(running);
     if (frame_len == 0) return {}; // running=false
@@ -714,7 +856,16 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
     }
 
     Bytes frame;
+#if CONFIG_MC_PROXY_ENABLE
+    if (proxy_enabled_ && state_ == State::Play && UnderPlayerControl()) {
+        socket_.ReceiveExact(frame, static_cast<std::size_t>(frame_len), running,
+                             &MinecraftConnection::PumpClientPacketsThunk, this);
+    } else {
+        socket_.ReceiveExact(frame, static_cast<std::size_t>(frame_len), running);
+    }
+#else
     socket_.ReceiveExact(frame, static_cast<std::size_t>(frame_len), running);
+#endif
     received_wire_bytes_ += static_cast<std::uint64_t>(frame_len);
 
 #if CONFIG_MC_PROXY_ENABLE
@@ -722,7 +873,8 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
         const auto stage = state_ == State::Login ? mc_proxy::Stage::Login :
                            state_ == State::Configuration ? mc_proxy::Stage::Configuration :
                            mc_proxy::Stage::Play;
-        proxy_reply_ = mc_proxy::ObserveFrame(stage, compression_threshold_, frame, esp_timer_get_time());
+        observed = mc_proxy::ObserveFrame(stage, compression_threshold_, frame, esp_timer_get_time());
+        proxy_reply_ = observed.proxy_reply;
     }
 #endif
 
@@ -738,13 +890,24 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
     if (uncomp_len < compression_threshold_ || uncomp_len > CONFIG_MC_MAX_FRAME_LENGTH)
         throw std::runtime_error("bad uncompressed_length: " + std::to_string(uncomp_len));
 
-    if (uncomp_len > 100000) {
-        // 超大包基本都是区块渲染包。流式解压前 16 字节窥探包头：
-        // 若正是 bot 所在区块且内存装得下 → 完整解压交给状态机缓存；
-        // 其余照旧静默丢弃，保住 RAM
-        Bytes wanted = TryInflateWantedChunk(frame, off, uncomp_len);
-        if (!wanted.empty()) return wanted;
-        return {0x80, 0x80, 0x01}; // 未使用的虚拟 Packet ID (16384)，让状态机静默丢弃
+    std::int32_t peek_pid = -1;
+    bool has_chunk_coords = false;
+    std::int32_t cx = 0, cz = 0;
+    bool header_known = false;
+#if CONFIG_MC_PROXY_ENABLE
+    if (has_observed && observed.packet_id >= 0) {
+        peek_pid = observed.packet_id;
+        has_chunk_coords = observed.has_chunk_coords;
+        cx = observed.chunk_x;
+        cz = observed.chunk_z;
+        header_known = true;
+    }
+#endif
+    if (!header_known) {
+        header_known = PeekCompressedHeader(frame, off, &peek_pid, &has_chunk_coords, &cx, &cz);
+    }
+    if (header_known && !ShouldInflatePacket(peek_pid, has_chunk_coords, cx, cz)) {
+        return {0x80, 0x80, 0x01}; // 状态机无需处理的压缩大包（如边缘区块/光照），跳过全量解压
     }
 
     try {
@@ -755,6 +918,8 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
                                  static_cast<uLong>(frame.size() - off));
         if (z != Z_OK || dest_len != packet.size())
             throw std::runtime_error("zlib uncompress failed: " + std::to_string(z));
+        if (peek_pid == PacketId::PlayClientbound::LevelChunkWithLight && uncomp_len > 100000)
+            ESP_LOGI(TAG, "[chunk] inflated own-chunk packet (%" PRId32 " B)", uncomp_len);
         return packet;
     } catch (const std::bad_alloc&) {
         // 解压缓冲分配失败：丢这一包，别丢整条连接
@@ -1199,57 +1364,6 @@ bool MinecraftConnection::CurrentChunk(std::int32_t* cx, std::int32_t* cz) const
     return true;
 }
 
-/// 流式解压超大压缩帧的前若干字节，窥出 pid + 区块坐标。
-/// 只有「是区块包 && 是 bot 所在区块 && 分配得起」才完整解压返回；否则空
-Bytes MinecraftConnection::TryInflateWantedChunk(const Bytes& frame, const std::size_t off,
-                                                 const std::int32_t uncomp_len)
-{
-    std::int32_t my_cx = 0, my_cz = 0;
-    if (!CurrentChunk(&my_cx, &my_cz)) return {};
-
-    // 窥探头部：pid(VarInt,区块包=1字节) + chunkX(4) + chunkZ(4)
-    std::uint8_t head[16] = {};
-    z_stream zs{};
-    if (inflateInit(&zs) != Z_OK) return {};
-    zs.next_in   = const_cast<Bytef*>(frame.data() + off);
-    zs.avail_in  = static_cast<uInt>(frame.size() - off);
-    zs.next_out  = head;
-    zs.avail_out = sizeof(head);
-    const int zret = inflate(&zs, Z_SYNC_FLUSH);
-    const std::size_t peeked = sizeof(head) - zs.avail_out;
-    inflateEnd(&zs);
-    if ((zret != Z_OK && zret != Z_STREAM_END) || peeked < 12) return {};
-
-    Bytes peek(head, head + peeked);
-    std::size_t po = 0;
-    std::int32_t pid = 0;
-    try {
-        pid = ReadVarInt(peek, po);
-        if (pid != PacketId::PlayClientbound::LevelChunkWithLight) return {};
-        const std::int32_t cx = ReadInt32(peek, po);
-        const std::int32_t cz = ReadInt32(peek, po + 4);
-        if (cx != my_cx || cz != my_cz) return {};
-    } catch (...) {
-        return {};
-    }
-
-    // 命中：完整解压（实体板经 SPIRAM_USE_MALLOC 落到 PSRAM；分配不起就放弃）
-    try {
-        Bytes packet(static_cast<std::size_t>(uncomp_len));
-        uLongf dest_len = static_cast<uLongf>(packet.size());
-        const int z = uncompress(packet.data(), &dest_len,
-                                 frame.data() + off,
-                                 static_cast<uLong>(frame.size() - off));
-        if (z != Z_OK || dest_len != packet.size()) return {};
-        ESP_LOGI(TAG, "[chunk] inflated own-chunk packet (%" PRId32 " B)", uncomp_len);
-        return packet;
-    } catch (const std::bad_alloc&) {
-        ESP_LOGW(TAG, "[chunk] own-chunk packet %" PRId32 " B exceeds free heap, dropped",
-                 uncomp_len);
-        return {};
-    }
-}
-
 namespace {
 
 // 有界游标：解析 sections 缓冲（调色板容器），不抛异常
@@ -1657,9 +1771,15 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
     if (pid == PacketId::PlayClientbound::ChunkBatchStart) return;
     if (pid == PacketId::PlayClientbound::ChunkBatchFinished) {
         Bytes resp;
-        AppendFloat(resp, 1.0F);
+#if CONFIG_MC_PROXY_ENABLE
+        const float rate = UnderPlayerControl() ? mc_proxy::DesiredChunksPerTick() : 1.0F;
+#else
+        constexpr float rate = 1.0F;
+#endif
+        AppendFloat(resp, rate);
         SendPacket(PacketId::PlayServerbound::ChunkBatchReceived, resp);
-        ESP_LOGI(TAG, "[play] chunk batch discarded and acknowledged");
+        if (!UnderPlayerControl())
+            ESP_LOGI(TAG, "[play] chunk batch discarded and acknowledged");
         return;
     }
     if (pid == PacketId::PlayClientbound::Disconnect)
