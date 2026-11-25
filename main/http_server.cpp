@@ -29,10 +29,12 @@
 
 #if CONFIG_MC_HTTP_ENABLE
 
+#include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #include "esp_heap_caps.h"
@@ -42,6 +44,7 @@
 
 #include "bot_control.hpp"
 #include "account_manager.hpp"
+#include "mc_proxy_latency.hpp"
 #include "cJSON.h"
 #include "log_buffer.hpp"
 
@@ -322,6 +325,69 @@ static esp_err_t status_get(httpd_req_t* req)
              CONFIG_MC_HOST, CONFIG_MC_PORT, info.username, rank.c_str());
     return send_json(req, "200 OK", json);
 }
+
+#if CONFIG_MC_PROXY_ENABLE
+static esp_err_t send_latency_rows(httpd_req_t* req, const mc_proxy_latency::Sample* rows,
+                                   std::size_t count)
+{
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& row = rows[i];
+        char ack[16] = "null", gap[16] = "null";
+        if (row.ping_ack_us >= 0) std::snprintf(ack, sizeof(ack), "%" PRId32, row.ping_ack_us);
+        if (row.rx_gap_us >= 0) std::snprintf(gap, sizeof(gap), "%" PRId32, row.rx_gap_us);
+        char post_ack[192] = "null";
+        const auto& traffic = row.post_ack;
+        if (traffic.window_us) {
+            const int traffic_size = std::snprintf(post_ack, sizeof(post_ack),
+                "{\"window_us\":%" PRIu32 ",\"tcp_rx_bytes\":%" PRIu32 ",\"chunks\":%" PRIu32
+                ",\"chunk_wire_bytes\":%" PRIu32 ",\"max_rx_idle_us\":%" PRIu32 "}",
+                traffic.window_us, traffic.tcp_rx_bytes, traffic.chunks, traffic.chunk_wire_bytes,
+                traffic.max_rx_idle_us);
+            if (traffic_size < 0 || static_cast<std::size_t>(traffic_size) >= sizeof(post_ack))
+                return ESP_FAIL;
+        }
+        char json[352];
+        const int size = std::snprintf(json, sizeof(json),
+            "%s{\"sequence\":%" PRIu32 ",\"uptime_ms\":%" PRId64 ",\"upstream_us\":%" PRIu32
+            ",\"ping_ack_us\":%s,\"rx_gap_us\":%s,\"post_ack\":%s}", i ? "," : "", row.sequence,
+            row.completed_us / 1000, row.upstream_us, ack, gap, post_ack);
+        if (size < 0 || static_cast<std::size_t>(size) >= sizeof(json) ||
+            httpd_resp_send_chunk(req, json, size) != ESP_OK) return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t proxy_latency_get(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+    namespace latency = mc_proxy_latency;
+    if (!latency::Read(nullptr, 0, nullptr).available)
+        return send_json(req, "200 OK", "{\"available\":false}");
+
+    std::unique_ptr<latency::Sample, decltype(&std::free)> samples(
+        static_cast<latency::Sample*>(heap_caps_malloc(
+            latency::kSampleCapacity * sizeof(latency::Sample), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+        &std::free);
+    if (!samples)
+        return send_json(req, "503 Service Unavailable", "{\"error\":\"latency snapshot memory unavailable\"}");
+    latency::Sample spikes[latency::kSpikeCapacity];
+    const auto snapshot = latency::Read(samples.get(), latency::kSampleCapacity, spikes);
+    char header[192];
+    const int size = std::snprintf(header, sizeof(header),
+        "{\"available\":true,\"uptime_ms\":%" PRId64 ",\"completed\":%" PRIu32
+        ",\"expired\":%" PRIu32 ",\"dropped\":%" PRIu32 ",\"samples\":[",
+        esp_timer_get_time() / 1000, snapshot.completed, snapshot.expired, snapshot.dropped);
+    if (size < 0 || static_cast<std::size_t>(size) >= sizeof(header)) return ESP_FAIL;
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (httpd_resp_send_chunk(req, header, size) != ESP_OK ||
+        send_latency_rows(req, samples.get(), snapshot.samples) != ESP_OK ||
+        httpd_resp_sendstr_chunk(req, "],\"spikes\":[") != ESP_OK ||
+        send_latency_rows(req, spikes, snapshot.spikes) != ESP_OK ||
+        httpd_resp_sendstr_chunk(req, "]}") != ESP_OK) return ESP_FAIL;
+    return httpd_resp_send_chunk(req, nullptr, 0);
+}
+#endif
 
 static esp_err_t log_get(httpd_req_t* req)
 {
@@ -698,6 +764,9 @@ void http_server_start()
         { .uri = "/account/disconnect", .method = HTTP_POST, .handler = account_disconnect_post, .user_ctx = nullptr },
         { .uri = "/status",    .method = HTTP_GET,  .handler = status_get,    .user_ctx = nullptr },
         { .uri = "/log",       .method = HTTP_GET,  .handler = log_get,       .user_ctx = nullptr },
+#if CONFIG_MC_PROXY_ENABLE
+        { .uri = "/proxy/latency", .method = HTTP_GET, .handler = proxy_latency_get, .user_ctx = nullptr },
+#endif
         { .uri = "/inventory", .method = HTTP_GET,  .handler = inventory_get, .user_ctx = nullptr },
         { .uri = "/chunk",     .method = HTTP_GET,  .handler = chunk_get,     .user_ctx = nullptr },
         { .uri = "/blocks",    .method = HTTP_GET,  .handler = blocks_get,    .user_ctx = nullptr },

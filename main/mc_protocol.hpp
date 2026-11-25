@@ -59,6 +59,10 @@ public:
     /// 发送全部字节（循环直到完成）
     void SendAll(const Bytes& bytes);
     bool WaitReadable();
+#if CONFIG_MC_PROXY_ENABLE
+    void TrackProxyTransport();
+    std::uint32_t NextSendSequence() const { return next_send_sequence_; }
+#endif
 
     /// 接收 1 字节；running=false 时提前返回 false
     bool ReceiveByte(std::uint8_t& byte, const volatile bool& running);
@@ -78,6 +82,10 @@ private:
     void Close();
 
     int socket_ = -1; // lwIP 文件描述符，-1 = 无效
+#if CONFIG_MC_PROXY_ENABLE
+    std::uint32_t next_send_sequence_ = 0;
+    bool transport_tracked_ = false;
+#endif
 };
 
 // ── Minecraft 连接状态机 ──────────────────────────────────────────────────────

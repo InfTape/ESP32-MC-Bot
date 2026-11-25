@@ -92,6 +92,7 @@ class Protocol774Test(unittest.TestCase):
                 "MovePlayerPosRot": 30,
                 "MovePlayerRot": 31,
                 "MovePlayerStatusOnly": 32,
+                "PingRequest": 37,
                 "PlayerInput": 42,
                 "PlayerLoaded": 43,
                 "Pong": 44,

@@ -19,6 +19,7 @@
 // ── ESP-IDF ──────────────────────────────────────────────────────────────────
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "sdkconfig.h"
 
 // ── 标准 C++ ─────────────────────────────────────────────────────────────────
@@ -33,6 +34,8 @@
 
 #include "mc_protocol.hpp"
 #include "mc_proxy.hpp"
+#include "mc_proxy_latency.hpp"
+#include "mc_proxy_transport.hpp"
 #include "slot_reader.hpp"
 #include "text_component.hpp"
 
@@ -242,6 +245,7 @@ namespace PlayServerbound {
     constexpr std::int32_t MovePlayerPosRot   = 30;
     constexpr std::int32_t MovePlayerRot      = 31;
     constexpr std::int32_t MovePlayerStatusOnly = 32;
+    constexpr std::int32_t PingRequest        = 37;
     constexpr std::int32_t PlayerInput         = 42;
     constexpr std::int32_t PlayerLoaded       = 43;
     constexpr std::int32_t Pong               = 44;
@@ -257,6 +261,13 @@ namespace PlayServerbound {
 // ════════════════════════════════════════════════════════════════════════════
 
 TcpSocket::~TcpSocket() { Close(); }
+
+#if CONFIG_MC_PROXY_ENABLE
+void TcpSocket::TrackProxyTransport()
+{
+    transport_tracked_ = mc_proxy_transport::Track(socket_, next_send_sequence_);
+}
+#endif
 
 void TcpSocket::Connect(const std::string& host, const std::uint16_t port)
 {
@@ -309,6 +320,9 @@ void TcpSocket::SendAll(const Bytes& bytes)
                            chunk, 0);
         if (n <= 0) throw std::runtime_error("socket send failed");
         sent += static_cast<std::size_t>(n);
+#if CONFIG_MC_PROXY_ENABLE
+        if (transport_tracked_) next_send_sequence_ += static_cast<std::uint32_t>(n);
+#endif
     }
 }
 
@@ -391,6 +405,12 @@ bool TcpSocket::IsTimeout()
 void TcpSocket::Close()
 {
     if (socket_ < 0) return;
+#if CONFIG_MC_PROXY_ENABLE
+    if (transport_tracked_) {
+        mc_proxy_transport::Untrack();
+        transport_tracked_ = false;
+    }
+#endif
     close(socket_);
     socket_ = -1;
 }
@@ -478,6 +498,9 @@ void MinecraftConnection::Connect(const std::string& host, const std::uint16_t p
     }
 
     socket_.Connect(host, port);
+#if CONFIG_MC_PROXY_ENABLE
+    if (proxy_enabled_) socket_.TrackProxyTransport();
+#endif
     ESP_LOGI(TAG, "[network] connected to %s:%" PRIu16, host.c_str(), port);
 
     // Handshake
@@ -639,6 +662,13 @@ void MinecraftConnection::ForwardClientPacket(const Bytes& packet)
     } catch (const std::exception&) {
         return; // A malformed downstream packet must not terminate the bot session.
     }
+    if (id == PingRequest && payload.size() == 8) {
+        const auto token = ReadInt64(payload, 0);
+        const auto sent_us = esp_timer_get_time();
+        SendPacket(id, payload);
+        mc_proxy_latency::Sent(token, socket_.NextSendSequence(), sent_us);
+        return;
+    }
     SendPacket(id, payload);
 }
 #endif
@@ -692,7 +722,7 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
         const auto stage = state_ == State::Login ? mc_proxy::Stage::Login :
                            state_ == State::Configuration ? mc_proxy::Stage::Configuration :
                            mc_proxy::Stage::Play;
-        proxy_reply_ = mc_proxy::ObserveFrame(stage, compression_threshold_, frame);
+        proxy_reply_ = mc_proxy::ObserveFrame(stage, compression_threshold_, frame, esp_timer_get_time());
     }
 #endif
 

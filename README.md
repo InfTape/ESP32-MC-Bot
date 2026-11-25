@@ -133,6 +133,16 @@ python -m unittest discover -s tests -v
 
 可在 Linux 或 WSL 中用 `python3 tests/proxy_relay.py` 运行代理集成测试。测试需要 G++ 和 zlib 开发头文件，使用本地模拟的上下游连接。
 
+区块加载延迟诊断可在复测结束后通过 `GET /proxy/latency` 读取。设备在 PSRAM
+中保留最近 512 笔游戏内 Ping，以及最近 16 笔上游耗时达到 250 毫秒的记录。
+每笔的 `upstream_us` 是 ESP32 开始发送 Ping 到读完应答的耗时，
+`ping_ack_us` 是其中到 TCP 对端累计确认这笔 Ping 最后一个字节的耗时，
+`rx_gap_us` 是期间观察到的上游 TCP 接收序号缺口的累计时长。
+字段为 `null` 时表示样本缺少对应测量。
+每笔的 `post_ack` 统计从 ACK 到应答之间完整的 25 毫秒窗口。它包含上游 TCP
+数据字节数、已完整读取的区块数及其协议帧字节数，以及窗口内最长的无数据时长。
+窗口两端不足 25 毫秒的部分单独留出；`window_us` 给出实际统计范围。
+
 ---
 
 ## LAN HTTP 控制接口

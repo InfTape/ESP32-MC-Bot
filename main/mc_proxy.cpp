@@ -26,6 +26,8 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "mc_proxy_latency.hpp"
+#include "mc_proxy_transport.hpp"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -60,6 +62,7 @@ constexpr int kConfigFinish = 3;
 constexpr int kJoinGame = 48;
 constexpr int kPosition = 70;
 constexpr int kPing = 59;
+constexpr int kPingResult = 60;
 constexpr int kRespawn = 80;
 constexpr int kChunk = 44;
 constexpr int kForgetChunk = 37;
@@ -235,6 +238,7 @@ struct Session {
         replay.clear();
         output.Clear();
         input.Clear();
+        mc_proxy_latency::ClearPending();
         if (!keep_replies) {
             orphaned_replies.clear();
             pending_replies.clear();
@@ -816,6 +820,8 @@ void Start(const std::string& device_ip)
         return;
     }
     s_listening = true;
+    if (!mc_proxy_latency::Start())
+        ESP_LOGW(kTag, "Insufficient PSRAM for proxy latency diagnostics");
     ESP_LOGI(kTag, "Minecraft proxy listening on %s:%d, account %d",
              device_ip.c_str(), CONFIG_MC_PROXY_PORT, CONFIG_MC_PROXY_ACCOUNT);
 }
@@ -849,11 +855,15 @@ void FrameDropped()
     s.replay_valid = false;
 }
 
-bool ObserveFrame(Stage stage, int32_t compression, const Bytes& frame)
+bool ObserveFrame(Stage stage, int32_t compression, const Bytes& frame, int64_t arrived_us)
 {
     try {
         const Header header = Peek(frame, compression);
         const int id = header.id;
+        if (stage == Stage::Play && id == kChunk)
+            mc_proxy_transport::RecordChunk(frame.size(), arrived_us);
+        if (stage == Stage::Play && id == kPingResult && header.payload_prefix.size() == 8)
+            mc_proxy_latency::Received(mc::ReadInt64(header.payload_prefix, 0), arrived_us);
         std::lock_guard lock(s.mutex);
         s.compression = compression;
         if (stage == Stage::Login) {

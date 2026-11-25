@@ -223,6 +223,16 @@ def run(upstream_server, command):
             expect(upstream, 0, b"\x47")
             expect(upstream, 30, movement)
 
+            query = struct.pack(">q", -(1 << 60))
+            client.sendall(wire(37, query))
+            expect(upstream, 37, query)
+            time.sleep(0.27)
+            upstream.sendall(wire(60, query))
+            expect(client, 60, query)
+            count, wait_us, ack_us, gap_us = map(int, command("latency").split())
+            assert count == 1 and wait_us >= 250_000
+            assert (ack_us, gap_us) == (-1, -1)  # The host fixture uses native TCP.
+
         wait_ready()
         assert command() == "sent"
         expect(upstream, 6, text("fixture"))
@@ -259,7 +269,8 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         binary = pathlib.Path(directory) / "proxy_fixture"
         sources = [root / "main" / name for name in (
-            "mc_proxy.cpp", "mc_protocol.cpp", "slot_reader.cpp", "text_component.cpp"
+            "mc_proxy.cpp", "mc_proxy_latency.cpp", "mc_proxy_transport.cpp",
+            "mc_protocol.cpp", "slot_reader.cpp", "text_component.cpp"
         )]
         subprocess.run([
             "g++", "-std=c++20", "-O2", "-pthread", "-Wall", "-Wextra",
@@ -278,8 +289,8 @@ def main():
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
             )
 
-            def command():
-                process.stdin.write("fixture\n")
+            def command(text="fixture"):
+                process.stdin.write(text + "\n")
                 process.stdin.flush()
                 assert select.select([process.stdout], [], [], 6)[0], "bot control did not respond"
                 return process.stdout.readline().strip()

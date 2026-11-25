@@ -10,6 +10,8 @@ idf_component_register(
         "log_buffer.cpp"
         "slot_reader.cpp"
         "mc_proxy.cpp"
+        "mc_proxy_latency.cpp"
+        "mc_proxy_transport.cpp"
     INCLUDE_DIRS
         "."
     # 网页控制台与方块映射表（NUL 结尾文本，经 _binary_*_start 引用）

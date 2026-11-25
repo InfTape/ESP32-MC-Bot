@@ -27,7 +27,7 @@ void Start(const std::string& device_ip);
 bool ForAccount(std::size_t account);
 void UpstreamStarted();
 void UpstreamEnded();
-bool ObserveFrame(Stage stage, std::int32_t compression, const mc::Bytes& frame);
+bool ObserveFrame(Stage stage, std::int32_t compression, const mc::Bytes& frame, std::int64_t arrived_us);
 void TrackPosition(double x, double z);
 void FrameDropped();
 bool ClientControls();
