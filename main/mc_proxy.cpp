@@ -254,12 +254,29 @@ struct Session {
         ClearPlay();
     }
 
-    bool Ready() const
+    const char* ReplayUnavailable() const
     {
-        return bot_connected && replay_valid && config_finished && login && join &&
-               has_position && std::any_of(chunks.begin(), chunks.end(), [&](const Chunk& chunk) {
-                   return chunk.x == center_x && chunk.z == center_z;
-               });
+        if (!bot_connected || !login) return "Waiting for the upstream account to log in";
+        if (!replay_valid) return "The upstream replay is unavailable until the account reconnects";
+        if (!config_finished || !join) return "Waiting for the upstream account to enter the world";
+        if (!has_position) return "Waiting for the upstream player position";
+        if (std::none_of(chunks.begin(), chunks.end(), [&](const Chunk& chunk) {
+                return chunk.x == center_x && chunk.z == center_z;
+            }))
+            return "Waiting for the chunk at the upstream player position";
+        return nullptr;
+    }
+
+    const char* TakeoverUnavailable() const
+    {
+        return phase == ClientPhase::None ? ReplayUnavailable() : "The account is already in use";
+    }
+
+    int64_t ChunkDistance(const int32_t x, const int32_t z) const
+    {
+        if (!has_position) return 0;
+        return std::max(std::llabs(static_cast<int64_t>(x) - center_x),
+                        std::llabs(static_cast<int64_t>(z) - center_z));
     }
 
     void ForgetChunk(const int32_t x, const int32_t z)
@@ -276,9 +293,15 @@ struct Session {
     {
         ForgetChunk(x, z);
         if (frame->size > kWorldBytes) return;
+        const int64_t distance = ChunkDistance(x, z);
         while (chunks.size() >= kChunkCount || world_bytes + frame->size > kWorldBytes) {
-            world_bytes -= chunks.front().frame->size + chunks.front().update_bytes;
-            chunks.pop_front();
+            const auto victim = std::max_element(chunks.begin(), chunks.end(), [&](const Chunk& a, const Chunk& b) {
+                return ChunkDistance(a.x, a.z) < ChunkDistance(b.x, b.z);
+            });
+            // Distant arrivals must never evict the chunk under the player.
+            if (distance > ChunkDistance(victim->x, victim->z)) return;
+            world_bytes -= victim->frame->size + victim->update_bytes;
+            chunks.erase(victim);
         }
         chunks.push_back({x, z, frame, 0, {}});
         world_bytes += frame->size;
@@ -291,13 +314,16 @@ struct Session {
         });
         if (found == chunks.end()) return;
         const std::size_t estimate = frame.size() + 5;
-        if (estimate > kChunkUpdateBytes - found->update_bytes ||
-            estimate > kWorldBytes - world_bytes || found->updates.size() >= 32) {
-            // Once a delta is missing the old chunk should not be replayed.
-            world_bytes -= found->frame->size + found->update_bytes;
-            chunks.erase(found);
-            return;
+        if (estimate > kChunkUpdateBytes) return;
+        while (!found->updates.empty() &&
+               (estimate > kChunkUpdateBytes - found->update_bytes ||
+                estimate > kWorldBytes - world_bytes || found->updates.size() >= 32)) {
+            const std::size_t bytes = found->updates.front()->size;
+            found->update_bytes -= bytes;
+            world_bytes -= bytes;
+            found->updates.erase(found->updates.begin());
         }
+        if (estimate > kWorldBytes - world_bytes) return;
         Frame saved = SaveFrame(frame, true);
         found->updates.push_back(saved);
         found->update_bytes += saved->size;
@@ -405,10 +431,10 @@ struct Reservation {
         if (s.client == id) s.DropClient();
     }
 
-    bool Acquire()
+    const char* Acquire()
     {
         std::lock_guard lock(s.mutex);
-        if (!s.Ready() || s.phase != ClientPhase::None) return false;
+        if (const char* reason = s.TakeoverUnavailable()) return reason;
         compression = s.compression;
         login = s.login;
         configuration = s.configuration;
@@ -416,7 +442,7 @@ struct Reservation {
         id = s.next_client;
         s.client = id;
         s.phase = ClientPhase::Login;
-        return true;
+        return nullptr;
     }
     bool Valid() const
     {
@@ -426,7 +452,7 @@ struct Reservation {
     bool RequestPlay() const
     {
         std::lock_guard lock(s.mutex);
-        if (s.client != id || !s.Ready()) return false;
+        if (s.client != id || s.ReplayUnavailable()) return false;
         s.phase = ClientPhase::Replay;
         return true;
     }
@@ -571,14 +597,14 @@ void Status(int fd, int64_t deadline)
 {
     const Bytes request = Read(fd, -1, deadline);
     if (request != Bytes{0}) return;
-    bool ready;
+    const char* reason;
     {
         std::lock_guard lock(s.mutex);
-        ready = s.Ready() && s.phase == ClientPhase::None;
+        reason = s.TakeoverUnavailable();
     }
     Bytes reply;
-    std::string json = R"({"version":{"name":"1.21.11","protocol":774},"players":{"max":1,"online":0},"description":{"text":")";
-    json += ready ? "ESP32-MC-Bot: ready for takeover" : "ESP32-MC-Bot: upstream not ready or busy";
+    std::string json = R"({"version":{"name":"1.21.11","protocol":774},"players":{"max":1,"online":0},"description":{"text":"ESP32-MC-Bot: )";
+    json += reason ? reason : "ready for takeover";
     json += R"("}})";
     AppendString(reply, json);
     Send(fd, 0, reply, -1, deadline);
@@ -688,8 +714,8 @@ void HandleClient(const int fd)
     }
 
     Reservation reservation;
-    if (!reservation.Acquire()) {
-        Reject(fd, "The ESP32 account is not ready for takeover", deadline);
+    if (const char* reason = reservation.Acquire()) {
+        Reject(fd, reason, deadline);
         return;
     }
     const int compression = reservation.compression;
@@ -921,7 +947,7 @@ void BeginPlay(const Position& position)
 {
     std::lock_guard lock(s.mutex);
     if (s.phase != ClientPhase::Replay || s.in_bundle) return;
-    if (!s.Ready() || !std::isfinite(position.y) ||
+    if (s.ReplayUnavailable() || !std::isfinite(position.y) ||
         !std::isfinite(position.yaw) || !std::isfinite(position.pitch)) {
         s.DropClient();
         return;
