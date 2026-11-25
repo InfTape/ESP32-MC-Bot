@@ -206,13 +206,37 @@ def run(upstream_server, command):
             client.sendall(frame[4:])
             expect(upstream, 30, movement)
 
+            ping = struct.pack(">i", -742)
+            upstream.sendall(wire(59, ping))
+            expect(client, 59, ping)
+            assert not select.select([upstream], [], [], 0.1)[0], "proxy answered before the client"
+            client.sendall(wire(42, b"\x00") + wire(44, ping) + wire(12))
+            expect(upstream, 42, b"\x00")
+            expect(upstream, 44, ping)
+            expect(upstream, 12)
+
+            position = struct.pack(">ddddddffi", 5.5, 64, 2.5, 0, 0, 0, 90, 5, 0)
+            upstream.sendall(wire(70, b"\x47" + position))
+            expect(client, 70, b"\x47" + position)
+            assert not select.select([upstream], [], [], 0.1)[0], "proxy confirmed before client teleport"
+            client.sendall(wire(0, b"\x47") + wire(30, movement))
+            expect(upstream, 0, b"\x47")
+            expect(upstream, 30, movement)
+
         wait_ready()
         assert command() == "sent"
         expect(upstream, 6, text("fixture"))
         with takeover(login, configuration, chunk, 5.5, deltas[-32:]) as client:
+            ping = struct.pack(">i", -743)
+            upstream.sendall(wire(59, ping) + wire(70, b"\x48" + position))
+            expect(client, 59, ping)
+            expect(client, 70, b"\x48" + position)
             data = random.Random(74).randbytes(550 * 1024)
             upstream.sendall(wire(119, data))
             assert client.recv(1) == b""
+            expect(upstream, 44, ping)
+            expect(upstream, 0, b"\x48")
+            expect(upstream, 30, movement)
             upstream.sendall(wire(43, b"bot-aliv"))
             expect(upstream, 27, b"bot-aliv")
         wait_ready()

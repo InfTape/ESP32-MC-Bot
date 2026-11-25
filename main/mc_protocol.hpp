@@ -205,7 +205,9 @@ private:
     void          CheckBotControl() const;
 #if CONFIG_MC_PROXY_ENABLE
     void          ServiceProxy();
+    void          SendProxyFallbackReplies();
     void          ForwardClientPacket(const Bytes& packet);
+    bool          proxy_reply_ = false;
 #endif
 
 

@@ -59,6 +59,7 @@ constexpr int kSetCompression = 3;
 constexpr int kConfigFinish = 3;
 constexpr int kJoinGame = 48;
 constexpr int kPosition = 70;
+constexpr int kPing = 59;
 constexpr int kRespawn = 80;
 constexpr int kChunk = 44;
 constexpr int kForgetChunk = 37;
@@ -223,8 +224,10 @@ struct Session {
     std::deque<Frame> replay;
     BufferedFrames output;
     BufferedFrames input;
+    std::deque<PendingReply> pending_replies;
+    std::deque<PendingReply> orphaned_replies;
 
-    void DropClient()
+    void DropClient(bool keep_replies = true)
     {
         phase = ClientPhase::None;
         client = 0;
@@ -232,6 +235,12 @@ struct Session {
         replay.clear();
         output.Clear();
         input.Clear();
+        if (!keep_replies) {
+            orphaned_replies.clear();
+            pending_replies.clear();
+        } else if (!pending_replies.empty()) {
+            orphaned_replies.swap(pending_replies);
+        }
     }
 
     void ClearPlay()
@@ -269,7 +278,9 @@ struct Session {
 
     const char* TakeoverUnavailable() const
     {
-        return phase == ClientPhase::None ? ReplayUnavailable() : "The account is already in use";
+        if (phase != ClientPhase::None) return "The account is already in use";
+        if (!orphaned_replies.empty()) return "Waiting for the account to finish handing back control";
+        return ReplayUnavailable();
     }
 
     int64_t ChunkDistance(const int32_t x, const int32_t z) const
@@ -664,9 +675,11 @@ void Relay(int fd, int compression, const Reservation& reservation)
             const Bytes packet = reader.Finish(compression);
             std::size_t offset = 0;
             const int id = ReadVarInt(packet, offset);
-            if (id == 0) {
-                if (ReadVarInt(packet, offset) == 0) synchronized = true;
-                continue; // The upstream bot confirms teleports, including live ones.
+            if (id == 0 && !synchronized) {
+                // Only the initial position replay is a proxy-generated teleport.
+                if (ReadVarInt(packet, offset) == 0 && offset == packet.size())
+                    synchronized = true;
+                continue;
             }
             if (!synchronized || id < 0 || id > 65) continue;
             switch (id) {
@@ -677,7 +690,6 @@ void Relay(int fd, int compression, const Reservation& reservation)
             case 20: // The bot does not share upstream cookies.
             case 27: // KeepAlive
             case 43: // Player Loaded
-            case 44: // Pong
                 continue;
             default:
                 if (!reservation.Submit(packet)) return;
@@ -823,7 +835,7 @@ void UpstreamStarted()
 void UpstreamEnded()
 {
     std::lock_guard lock(s.mutex);
-    s.DropClient();
+    s.DropClient(false);
     s.ClearConfig();
     s.login.reset();
     s.compression = -1;
@@ -837,7 +849,7 @@ void FrameDropped()
     s.replay_valid = false;
 }
 
-void ObserveFrame(Stage stage, int32_t compression, const Bytes& frame)
+bool ObserveFrame(Stage stage, int32_t compression, const Bytes& frame)
 {
     try {
         const Header header = Peek(frame, compression);
@@ -847,7 +859,7 @@ void ObserveFrame(Stage stage, int32_t compression, const Bytes& frame)
         if (stage == Stage::Login) {
             if (id == kLoginSuccess && frame.size() <= kBootstrapPacketBytes)
                 s.login = SaveFrame(frame, true);
-            return;
+            return false;
         }
         if (stage == Stage::Configuration) {
             if (id == kConfigFinish) {
@@ -864,19 +876,19 @@ void ObserveFrame(Stage stage, int32_t compression, const Bytes& frame)
                     s.configuration.push_back(std::move(saved));
                 }
             }
-            return;
+            return false;
         }
 
         if (id == kStartConfiguration || id == kTransfer) {
-            s.DropClient();
+            s.DropClient(false);
             s.ClearConfig();
             s.replay_valid = id == kStartConfiguration;
-            return;
+            return false;
         }
         if (id == 0) s.in_bundle = !s.in_bundle;
 
         if (id == kJoinGame) {
-            if (s.phase != ClientPhase::None) s.DropClient();
+            if (s.phase != ClientPhase::None) s.DropClient(false);
             s.ClearPlay();
             if (frame.size() <= kBootstrapPacketBytes) s.join = SaveFrame(frame, true);
         } else if (id == kRespawn) {
@@ -904,21 +916,35 @@ void ObserveFrame(Stage stage, int32_t compression, const Bytes& frame)
             ESP_LOGW(kTag, "Client detached because a frame exceeded the relay budget");
             s.DropClient();
         }
-        if (!cache_chunk && !cache_state && (!is_live || s.phase != ClientPhase::Play)) return;
+        const bool needs_reply = id == kPing || id == kPosition;
+        if (needs_reply && s.phase == ClientPhase::Play && s.pending_replies.size() >= 192) {
+            ESP_LOGW(kTag, "Minecraft client has too many unanswered server packets");
+            s.DropClient();
+        }
+        if (!cache_chunk && !cache_state && (!is_live || s.phase != ClientPhase::Play)) return false;
         Frame saved = SaveFrame(frame, true);
         if (cache_chunk) {
             s.SaveChunk(ReadInt32(header.payload_prefix, 0), ReadInt32(header.payload_prefix, 4), saved);
         } else if (cache_state) {
             s.SavePlayState(id, key, saved);
         }
-        if (s.phase == ClientPhase::Play && is_live && !s.output.Push(saved, kRelayBytes, 192)) {
-            ESP_LOGW(kTag, "Slow Minecraft client exceeded relay queue");
-            s.DropClient();
+        if (s.phase == ClientPhase::Play && is_live) {
+            if (!s.output.Push(saved, kRelayBytes, 192)) {
+                ESP_LOGW(kTag, "Slow Minecraft client exceeded relay queue");
+                s.DropClient();
+            } else if (needs_reply) {
+                std::size_t offset = 0;
+                s.pending_replies.push_back(id == kPing
+                    ? PendingReply{ReplyKind::Pong, ReadInt32(header.payload_prefix, 0)}
+                    : PendingReply{ReplyKind::Teleport, ReadVarInt(header.payload_prefix, offset)});
+                return true;
+            }
         }
     } catch (const std::exception& error) {
         ESP_LOGW(kTag, "Packet replay invalidated: %s", error.what());
         FrameDropped();
     }
+    return false;
 }
 
 void TrackPosition(double x, double z)
@@ -1017,6 +1043,34 @@ bool NextClientPacket(Bytes& packet)
         s.DropClient();
         return false;
     }
+    return true;
+}
+
+bool AcceptClientReply(ReplyKind kind, int32_t id)
+{
+    std::lock_guard lock(s.mutex);
+    const auto found = std::find_if(s.pending_replies.begin(), s.pending_replies.end(), [&](const PendingReply& reply) {
+        return reply.kind == kind && reply.id == id;
+    });
+    if (found == s.pending_replies.end()) return false;
+    s.pending_replies.erase(found);
+    return true;
+}
+
+bool ClientTeleportPending()
+{
+    std::lock_guard lock(s.mutex);
+    return std::any_of(s.pending_replies.begin(), s.pending_replies.end(), [](const PendingReply& reply) {
+        return reply.kind == ReplyKind::Teleport;
+    });
+}
+
+bool NextOrphanedReply(PendingReply& reply)
+{
+    std::lock_guard lock(s.mutex);
+    if (s.orphaned_replies.empty()) return false;
+    reply = s.orphaned_replies.front();
+    s.orphaned_replies.pop_front();
     return true;
 }
 

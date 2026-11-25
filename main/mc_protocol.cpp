@@ -522,6 +522,7 @@ void MinecraftConnection::Run(const volatile bool& running)
 #if CONFIG_MC_PROXY_ENABLE
 void MinecraftConnection::ServiceProxy()
 {
+    SendProxyFallbackReplies();
     if (mc_proxy::ReplayRequested()) {
         const MutexGuard guard(send_mutex_);
         if (state_ == State::Play && has_position_)
@@ -532,6 +533,30 @@ void MinecraftConnection::ServiceProxy()
         const MutexGuard guard(send_mutex_);
         if (state_ == State::Play && UnderPlayerControl())
             ForwardClientPacket(packet);
+    }
+}
+
+void MinecraftConnection::SendProxyFallbackReplies()
+{
+    mc_proxy::PendingReply reply{};
+    while (mc_proxy::NextOrphanedReply(reply)) {
+        const MutexGuard guard(send_mutex_);
+        Bytes payload;
+        if (reply.kind == mc_proxy::ReplyKind::Pong) {
+            AppendInt32(payload, reply.id);
+            SendPacket(PacketId::PlayServerbound::Pong, payload);
+        } else {
+            AppendVarInt(payload, reply.id);
+            SendPacket(PacketId::PlayServerbound::AcceptTeleportation, payload);
+            Bytes position;
+            AppendDouble(position, x_);
+            AppendDouble(position, y_);
+            AppendDouble(position, z_);
+            AppendFloat(position, yaw_);
+            AppendFloat(position, pitch_);
+            position.push_back(on_ground_ ? 1 : 0);
+            SendPacket(PacketId::PlayServerbound::MovePlayerPosRot, position);
+        }
     }
 }
 
@@ -546,7 +571,15 @@ void MinecraftConnection::ForwardClientPacket(const Bytes& packet)
         payload = CopyPayload(packet, offset, packet.size() - offset);
         bool position = id == MovePlayerPos || id == MovePlayerPosRot;
         bool rotation = id == MovePlayerRot || id == MovePlayerPosRot;
-        if (position || rotation || id == MovePlayerStatusOnly) {
+        if (id == AcceptTeleportation) {
+            std::size_t end = 0;
+            const auto teleport = ReadVarInt(payload, end);
+            if (end != payload.size() ||
+                !mc_proxy::AcceptClientReply(mc_proxy::ReplyKind::Teleport, teleport)) return;
+        } else if (id == Pong) {
+            if (payload.size() != 4 ||
+                !mc_proxy::AcceptClientReply(mc_proxy::ReplyKind::Pong, ReadInt32(payload, 0))) return;
+        } else if (position || rotation || id == MovePlayerStatusOnly) {
             if (payload.size() != (position ? 24U : 0U) + (rotation ? 8U : 0U) + 1U) return;
             const double x = position ? ReadDouble(payload, 0) : x_;
             const double y = position ? ReadDouble(payload, 8) : y_;
@@ -556,13 +589,15 @@ void MinecraftConnection::ForwardClientPacket(const Bytes& packet)
             if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
                 !std::isfinite(yaw) || !std::isfinite(pitch) ||
                 std::abs(x) > 3.0e7 || std::abs(y) > 3.0e7 || std::abs(z) > 3.0e7) return;
-            x_ = x;
-            y_ = y;
-            z_ = z;
-            yaw_ = yaw;
-            pitch_ = pitch;
-            on_ground_ = (payload.back() & 1U) != 0;
-            if (position) mc_proxy::TrackPosition(x_, z_);
+            if (!mc_proxy::ClientTeleportPending()) {
+                x_ = x;
+                y_ = y;
+                z_ = z;
+                yaw_ = yaw;
+                pitch_ = pitch;
+                on_ground_ = (payload.back() & 1U) != 0;
+                if (position) mc_proxy::TrackPosition(x_, z_);
+            }
         } else if (id == PlayerInput) {
             if (payload.size() != 1) return;
             last_player_input_flags_ = payload.front();
@@ -626,6 +661,9 @@ std::int32_t MinecraftConnection::ReceiveSocketVarInt(const volatile bool& runni
 
 Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
 {
+#if CONFIG_MC_PROXY_ENABLE
+    proxy_reply_ = false;
+#endif
     const std::int32_t frame_len = ReceiveSocketVarInt(running);
     if (frame_len == 0) return {}; // running=false
 
@@ -654,7 +692,7 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
         const auto stage = state_ == State::Login ? mc_proxy::Stage::Login :
                            state_ == State::Configuration ? mc_proxy::Stage::Configuration :
                            mc_proxy::Stage::Play;
-        mc_proxy::ObserveFrame(stage, compression_threshold_, frame);
+        proxy_reply_ = mc_proxy::ObserveFrame(stage, compression_threshold_, frame);
     }
 #endif
 
@@ -1481,11 +1519,13 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
         return;
     }
     if (pid == PacketId::PlayClientbound::Ping) {
-        const std::int32_t id = ReadInt32(pkt, off);
-        (void)id;
+        ++ping_count_;
+#if CONFIG_MC_PROXY_ENABLE
+        if (proxy_reply_) return;
+        if (proxy_enabled_) SendProxyFallbackReplies();
+#endif
         const Bytes payload = CopyPayload(pkt, off, 4);
         SendPacket(PacketId::PlayServerbound::Pong, payload);
-        ++ping_count_;
         return;
     }
     if (pid == PacketId::PlayClientbound::SetTitleText ||
@@ -1539,6 +1579,9 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
 #endif
         }
 
+#if CONFIG_MC_PROXY_ENABLE
+        if (proxy_reply_) return;
+#endif
         // Bot 控制阶段的原版顺序：先以 PosRot 回报落点，再 Accept。
         if (has_position_) {
             const MutexGuard guard(send_mutex_);
