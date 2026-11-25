@@ -110,7 +110,7 @@ def status():
         return description
 
 
-def takeover(login, configuration, chunk, expected_x, deltas):
+def takeover(login, configuration, chunks, expected_x, deltas):
     client = client_socket()
     client.sendall(handshake(774, 2) + wire(0, text("LocalPlayer") + bytes(16), -1))
     expect(client, 3, vint(THRESHOLD), -1)
@@ -121,6 +121,7 @@ def takeover(login, configuration, chunk, expected_x, deltas):
     expect(client, 3)
     client.sendall(wire(3))
     expect(client, 48, b"world")
+    expect(client, 93, vint(16))
     expect(client, 92, b"\0\0")
     teleport = expect(client, 70)
     teleport_id, position = split(teleport)
@@ -128,8 +129,9 @@ def takeover(login, configuration, chunk, expected_x, deltas):
     assert struct.unpack_from(">d", position)[0] == expected_x
     expect(client, 38, b"\x0d" + bytes(4))
     expect(client, 12, b"")
-    expect(client, 44, chunk)
-    expect(client, 11, b"\x01")
+    for expected_chunk in chunks:
+        expect(client, 44, expected_chunk)
+    expect(client, 11, vint(len(chunks)))
     for delta in deltas:
         expect(client, 8, delta)
     client.sendall(wire(0, b"\0") + wire(10, struct.pack(">f", 1)) + wire(43))
@@ -173,11 +175,13 @@ def run(upstream_server, command):
         expect(upstream, 0, b"\x11")
         assert "Waiting for the chunk at the upstream player position" in status()["description"]["text"]
 
-        # Some servers send more chunks than the requested view distance.
+        # Some servers send far more chunks than the requested view distance.
+        nearby_ring = [struct.pack(">ii", x, 0) + chunk[8:] for x in (3, 5, 8, 12)]
+        distant_flood = [struct.pack(">ii", x, 0) + chunk[8:] for x in range(13, 660)]
+        replayed_chunks = [chunk, *nearby_ring]
         upstream.sendall(wire(12) + wire(44, chunk) + b"".join(
-            wire(44, struct.pack(">ii", x, 0) + chunk[8:])
-            for x in range(3, 39)
-        ) + b"".join(wire(8, delta) for delta in deltas) + wire(11, vint(37)))
+            wire(44, item) for item in (*reversed(nearby_ring), *distant_flood)
+        ) + b"".join(wire(8, delta) for delta in deltas) + wire(11, vint(1 + len(nearby_ring) + len(distant_flood))))
         expect(upstream, 10)
 
         with socket.socket() as unauthorized:
@@ -191,7 +195,7 @@ def run(upstream_server, command):
             obsolete.sendall(handshake(773, 2) + wire(0, text("OldClient") + bytes(16), -1))
             assert b"1.21.11" in expect(obsolete, 0, compression=-1)
 
-        with takeover(login, configuration, chunk, 1.5, deltas[-32:]) as client:
+        with takeover(login, configuration, replayed_chunks, 1.5, deltas[-32:]) as client:
             assert command() == "blocked"
             keepalive = struct.pack(">q", 123456789)
             upstream.sendall(wire(43, keepalive) + wire(119, b'live-update' * 9))
@@ -236,7 +240,7 @@ def run(upstream_server, command):
         wait_ready()
         assert command() == "sent"
         expect(upstream, 6, text("fixture"))
-        with takeover(login, configuration, chunk, 5.5, deltas[-32:]) as client:
+        with takeover(login, configuration, replayed_chunks, 5.5, deltas[-32:]) as client:
             ping = struct.pack(">i", -743)
             upstream.sendall(wire(59, ping) + wire(70, b"\x48" + position))
             expect(client, 59, ping)
@@ -251,7 +255,7 @@ def run(upstream_server, command):
             expect(upstream, 27, b"bot-aliv")
         wait_ready()
 
-        with takeover(login, configuration, chunk, 5.5, deltas[-32:]) as client:
+        with takeover(login, configuration, replayed_chunks, 5.5, deltas[-32:]) as client:
             upstream.sendall(wire(116))
             assert client.recv(1) == b""
             expect(upstream, 15)

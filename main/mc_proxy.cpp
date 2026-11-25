@@ -46,14 +46,16 @@ using mc::ReadVarInt;
 
 constexpr char kTag[] = "mc_proxy";
 constexpr std::size_t kConfigBytes = 384 * 1024;
-constexpr std::size_t kWorldBytes = 1024 * 1024;
+constexpr std::size_t kWorldBytes = 4608 * 1024;
 constexpr std::size_t kStateBytes = 128 * 1024;
 constexpr std::size_t kBootstrapPacketBytes = 32 * 1024;
 constexpr std::size_t kChunkUpdateBytes = 24 * 1024;
 constexpr std::size_t kRelayBytes = 512 * 1024;
 constexpr std::size_t kInputBytes = 64 * 1024;
 constexpr std::size_t kClientPacketBytes = 16 * 1024;
-constexpr std::size_t kChunkCount = 25;
+constexpr std::size_t kChunkCount = 625;
+constexpr int32_t kReplayRadius = 12;
+constexpr int32_t kClientChunkRadius = 16;
 constexpr int64_t kSecond = 1000000;
 
 // Protocol 774 clientbound packet IDs used by the replay.
@@ -71,6 +73,7 @@ constexpr int kChunkBatchStart = 12;
 constexpr int kChunkBatchFinish = 11;
 constexpr int kGameEvent = 38;
 constexpr int kChunkCenter = 92;
+constexpr int kChunkRadius = 93;
 constexpr int kStartConfiguration = 116;
 constexpr int kTransfer = 127;
 
@@ -1002,9 +1005,9 @@ ObservedFrame ObserveFrame(Stage stage, int32_t compression, const Bytes& frame,
             const bool urgent = id == kPingResult && !s.in_bundle;
             const bool pushed = urgent
                 ? (saved->size <= kRelayBytes - s.output.bytes &&
-                   s.priority_output.Push(saved, kRelayBytes - s.output.bytes, 32))
+                   s.priority_output.Push(saved, kRelayBytes - s.output.bytes, 64))
                 : (saved->size <= kRelayBytes - s.priority_output.bytes &&
-                   s.output.Push(saved, kRelayBytes - s.priority_output.bytes, 192));
+                   s.output.Push(saved, kRelayBytes - s.priority_output.bytes, 2048));
             if (!pushed) {
                 ESP_LOGW(kTag, "Slow Minecraft client exceeded relay queue");
                 s.DropClient();
@@ -1078,6 +1081,9 @@ void BeginPlay(const Position& position)
         s.replay.push_back(s.join);
         if (s.respawn) s.replay.push_back(s.respawn);
         for (const auto& entry : s.play_state) s.replay.push_back(entry.frame);
+        Bytes radius;
+        AppendVarInt(radius, kClientChunkRadius);
+        append(kChunkRadius, radius);
         Bytes center;
         AppendVarInt(center, cx);
         AppendVarInt(center, cz);
@@ -1096,22 +1102,27 @@ void BeginPlay(const Position& position)
         AppendFloat(loading, 0.0F);
         append(kGameEvent, loading);
         append(kChunkBatchStart);
-        int32_t count = 0;
-        auto nearby = [&](const Chunk& chunk) {
-            return std::llabs(static_cast<int64_t>(chunk.x) - cx) <= 2 &&
-                   std::llabs(static_cast<int64_t>(chunk.z) - cz) <= 2;
+        auto dist = [&](const Chunk& chunk) {
+            return std::max(std::llabs(static_cast<int64_t>(chunk.x) - cx),
+                            std::llabs(static_cast<int64_t>(chunk.z) - cz));
         };
+        std::vector<const Chunk*> ordered;
+        ordered.reserve(s.chunks.size());
         for (const auto& chunk : s.chunks) {
-            if (!nearby(chunk)) continue;
-            s.replay.push_back(chunk.frame);
-            ++count;
+            if (dist(chunk) <= kReplayRadius)
+                ordered.push_back(&chunk);
         }
+        std::stable_sort(ordered.begin(), ordered.end(), [&](const Chunk* a, const Chunk* b) {
+            return dist(*a) < dist(*b);
+        });
+        for (const Chunk* chunk : ordered)
+            s.replay.push_back(chunk->frame);
+        const int32_t count = static_cast<int32_t>(ordered.size());
         Bytes batch;
         AppendVarInt(batch, count);
         append(kChunkBatchFinish, batch);
-        for (const auto& chunk : s.chunks) {
-            if (nearby(chunk))
-                s.replay.insert(s.replay.end(), chunk.updates.begin(), chunk.updates.end());
+        for (const Chunk* chunk : ordered) {
+            s.replay.insert(s.replay.end(), chunk->updates.begin(), chunk->updates.end());
         }
         s.phase = ClientPhase::Play;
         s.controls.store(true);
