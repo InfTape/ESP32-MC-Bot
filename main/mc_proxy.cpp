@@ -692,7 +692,7 @@ void Reject(int fd, const char* reason, int64_t deadline)
 void Relay(int fd, int compression, const Reservation& reservation)
 {
     Reader reader;
-    std::array<uint8_t, 1024> buffer{};
+    std::array<uint8_t, 2048> buffer{};
     Frame outgoing;
     std::size_t sent = 0;
     int64_t deadline = esp_timer_get_time() + 12 * kSecond;
@@ -711,13 +711,19 @@ void Relay(int fd, int compression, const Reservation& reservation)
         const int ready = select(fd + 1, &read_set, &write_set, nullptr, &timeout);
         if (ready < 0 && errno != EINTR) return;
         if (ready > 0 && FD_ISSET(fd, &write_set)) {
-            const int n = send(fd, outgoing->data + sent, outgoing->size - sent, MSG_DONTWAIT);
-            if (n > 0) {
-                sent += n;
-                deadline = esp_timer_get_time() + 12 * kSecond;
-                if (sent == outgoing->size) outgoing.reset();
-            } else if (n == 0 || !WouldBlock()) {
-                return;
+            for (int burst = 0; burst < 16 && outgoing; ++burst) {
+                const int n = send(fd, outgoing->data + sent, outgoing->size - sent, MSG_DONTWAIT);
+                if (n > 0) {
+                    sent += n;
+                    deadline = esp_timer_get_time() + 12 * kSecond;
+                    if (sent < outgoing->size) break;
+                    outgoing = reservation.TakeOutput();
+                    sent = 0;
+                } else if (n == 0 || !WouldBlock()) {
+                    return;
+                } else {
+                    break;
+                }
             }
         }
         if ((!synchronized || outgoing) && esp_timer_get_time() >= deadline)
@@ -869,7 +875,7 @@ void Start(const std::string& device_ip)
         return;
     }
     auto* args = new (std::nothrow) ListenerArgs{fd, allowed.s_addr};
-    if (!args || xTaskCreate(Listen, "mc_proxy", 6144, args, 5, nullptr) != pdPASS) {
+    if (!args || xTaskCreate(Listen, "mc_proxy", 8192, args, 5, nullptr) != pdPASS) {
         delete args;
         close(fd);
         ESP_LOGE(kTag, "Unable to start proxy task");
@@ -1051,9 +1057,9 @@ bool ClientActive()
 float DesiredChunksPerTick()
 {
     std::lock_guard lock(s.mutex);
-    if (s.output.bytes >= 192 * 1024) return 0.2F;
-    if (s.output.bytes >= 64 * 1024) return 0.5F;
-    return 1.0F;
+    if (s.output.bytes >= 256 * 1024) return 0.5F;
+    if (s.output.bytes >= 96 * 1024) return 2.0F;
+    return 25.0F;
 }
 
 bool ReplayRequested()

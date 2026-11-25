@@ -272,6 +272,10 @@ void TcpSocket::TrackProxyTransport()
 
 void TcpSocket::Connect(const std::string& host, const std::uint16_t port)
 {
+    rx_pos_ = 0;
+    rx_len_ = 0;
+    rx_buf_.resize(kRxBufferSize);
+
     addrinfo hints{};
     hints.ai_family   = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -332,6 +336,7 @@ void TcpSocket::SendAll(const Bytes& bytes)
 
 bool TcpSocket::WaitReadable(const int timeout_us)
 {
+    if (rx_pos_ < rx_len_) return true;
     fd_set readable;
     FD_ZERO(&readable);
     FD_SET(socket_, &readable);
@@ -344,9 +349,20 @@ bool TcpSocket::WaitReadable(const int timeout_us)
 
 bool TcpSocket::ReceiveByte(std::uint8_t& byte, const volatile bool& running)
 {
+    if (rx_pos_ < rx_len_) {
+        byte = rx_buf_[rx_pos_++];
+        return true;
+    }
+    if (rx_buf_.empty()) rx_buf_.resize(kRxBufferSize);
     while (running) {
-        const int n = recv(socket_, reinterpret_cast<char*>(&byte), 1, 0);
-        if (n == 1) return true;
+        const int n = recv(socket_, reinterpret_cast<char*>(rx_buf_.data()),
+                           static_cast<int>(rx_buf_.size()), 0);
+        if (n > 0) {
+            rx_len_ = static_cast<std::size_t>(n);
+            rx_pos_ = 1;
+            byte = rx_buf_[0];
+            return true;
+        }
         if (n == 0) throw std::runtime_error("server closed the connection");
         if (IsTimeout()) continue;
         throw std::runtime_error("socket recv failed");
@@ -360,16 +376,41 @@ void TcpSocket::ReceiveExact(Bytes& output, const std::size_t length,
 {
     output.resize(length);
     std::size_t received = 0;
+    if (rx_pos_ < rx_len_) {
+        const std::size_t take = std::min(length, rx_len_ - rx_pos_);
+        std::memcpy(output.data(), rx_buf_.data() + rx_pos_, take);
+        rx_pos_ += take;
+        received = take;
+    }
+    if (received == length) return;
+    if (rx_buf_.empty()) rx_buf_.resize(kRxBufferSize);
     if (on_idle == nullptr) {
         while (received < length && running) {
             const std::size_t rem = length - received;
-            const int chunk = static_cast<int>(
-                rem > static_cast<std::size_t>(std::numeric_limits<int>::max())
-                    ? std::numeric_limits<int>::max() : rem);
+            if (rem >= rx_buf_.size()) {
+                const int chunk = static_cast<int>(
+                    rem > static_cast<std::size_t>(std::numeric_limits<int>::max())
+                        ? std::numeric_limits<int>::max() : rem);
+                const int n = recv(socket_,
+                                   reinterpret_cast<char*>(output.data() + received),
+                                   chunk, 0);
+                if (n > 0) { received += static_cast<std::size_t>(n); continue; }
+                if (n == 0) throw std::runtime_error("server closed the connection");
+                if (IsTimeout()) continue;
+                throw std::runtime_error("socket recv failed");
+            }
             const int n = recv(socket_,
-                               reinterpret_cast<char*>(output.data() + received),
-                               chunk, 0);
-            if (n > 0) { received += static_cast<std::size_t>(n); continue; }
+                               reinterpret_cast<char*>(rx_buf_.data()),
+                               static_cast<int>(rx_buf_.size()), 0);
+            if (n > 0) {
+                const std::size_t avail = static_cast<std::size_t>(n);
+                const std::size_t take = std::min(rem, avail);
+                std::memcpy(output.data() + received, rx_buf_.data(), take);
+                received += take;
+                rx_pos_ = take;
+                rx_len_ = avail;
+                continue;
+            }
             if (n == 0) throw std::runtime_error("server closed the connection");
             if (IsTimeout()) continue;
             throw std::runtime_error("socket recv failed");
@@ -378,16 +419,33 @@ void TcpSocket::ReceiveExact(Bytes& output, const std::size_t length,
         std::int64_t idle_since = 0;
         while (received < length && running) {
             const std::size_t rem = length - received;
-            const int chunk = static_cast<int>(
-                rem > static_cast<std::size_t>(std::numeric_limits<int>::max())
-                    ? std::numeric_limits<int>::max() : rem);
-            const int n = recv(socket_,
-                               reinterpret_cast<char*>(output.data() + received),
-                               chunk, MSG_DONTWAIT);
-            if (n > 0) {
-                received += static_cast<std::size_t>(n);
-                idle_since = 0;
-                continue;
+            int n = 0;
+            if (rem >= rx_buf_.size()) {
+                const int chunk = static_cast<int>(
+                    rem > static_cast<std::size_t>(std::numeric_limits<int>::max())
+                        ? std::numeric_limits<int>::max() : rem);
+                n = recv(socket_,
+                         reinterpret_cast<char*>(output.data() + received),
+                         chunk, MSG_DONTWAIT);
+                if (n > 0) {
+                    received += static_cast<std::size_t>(n);
+                    idle_since = 0;
+                    continue;
+                }
+            } else {
+                n = recv(socket_,
+                         reinterpret_cast<char*>(rx_buf_.data()),
+                         static_cast<int>(rx_buf_.size()), MSG_DONTWAIT);
+                if (n > 0) {
+                    const std::size_t avail = static_cast<std::size_t>(n);
+                    const std::size_t take = std::min(rem, avail);
+                    std::memcpy(output.data() + received, rx_buf_.data(), take);
+                    received += take;
+                    rx_pos_ = take;
+                    rx_len_ = avail;
+                    idle_since = 0;
+                    continue;
+                }
             }
             if (n == 0) throw std::runtime_error("server closed the connection");
             if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
@@ -414,8 +472,13 @@ void TcpSocket::Shutdown()
 
 void TcpSocket::DiscardExact(const std::size_t length, const volatile bool& running)
 {
-    char sink[2048];
     std::size_t received = 0;
+    if (rx_pos_ < rx_len_) {
+        const std::size_t take = std::min(length, rx_len_ - rx_pos_);
+        rx_pos_ += take;
+        received = take;
+    }
+    char sink[2048];
     while (received < length && running) {
         const std::size_t rem = length - received;
         const int chunk = static_cast<int>(rem > sizeof(sink) ? sizeof(sink) : rem);
@@ -436,6 +499,8 @@ bool TcpSocket::IsTimeout()
 
 void TcpSocket::Close()
 {
+    rx_pos_ = 0;
+    rx_len_ = 0;
     if (socket_ < 0) return;
 #if CONFIG_MC_PROXY_ENABLE
     if (transport_tracked_) {
@@ -976,7 +1041,7 @@ void MinecraftConnection::SendConfigurationIdentity()
     // Client Information
     Bytes info;
     AppendString(info, "en_US");
-    info.push_back(2);          // view distance
+    info.push_back(4);          // view distance
     AppendVarInt(info, 0);      // chat mode: disabled
     info.push_back(1);          // chat colours
     info.push_back(0);          // displayed skin parts: none

@@ -82,7 +82,12 @@ private:
     static bool IsTimeout();
     void Close();
 
+    static constexpr std::size_t kRxBufferSize = 8192;
+
     int socket_ = -1; // lwIP 文件描述符，-1 = 无效
+    Bytes rx_buf_;
+    std::size_t rx_pos_ = 0;
+    std::size_t rx_len_ = 0;
 #if CONFIG_MC_PROXY_ENABLE
     std::uint32_t next_send_sequence_ = 0;
     bool transport_tracked_ = false;
