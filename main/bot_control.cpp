@@ -417,6 +417,7 @@ Status GetStatus(const std::size_t account)
     mc::MinecraftConnection* conn = s_conn[account];
     if (conn == nullptr) return status;
     status.connected = true;
+    if (conn->UnderPlayerControl()) status.action = "proxy";
     status.state = conn->StateName();
     status.has_pos = conn->GetPosition(&status.x, &status.y, &status.z);
     status.entities = conn->EntityCount();

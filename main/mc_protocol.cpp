@@ -22,6 +22,7 @@
 #include "sdkconfig.h"
 
 // ── 标准 C++ ─────────────────────────────────────────────────────────────────
+#include <algorithm>
 #include <cerrno>
 #include <cctype>
 #include <cinttypes>
@@ -31,6 +32,7 @@
 #include <stdexcept>
 
 #include "mc_protocol.hpp"
+#include "mc_proxy.hpp"
 #include "slot_reader.hpp"
 #include "text_component.hpp"
 
@@ -310,6 +312,18 @@ void TcpSocket::SendAll(const Bytes& bytes)
     }
 }
 
+bool TcpSocket::WaitReadable()
+{
+    fd_set readable;
+    FD_ZERO(&readable);
+    FD_SET(socket_, &readable);
+    timeval timeout{0, 25000};
+    const int ready = select(socket_ + 1, &readable, nullptr, nullptr, &timeout);
+    if (ready < 0 && errno != EINTR)
+        throw std::runtime_error("upstream select failed");
+    return ready > 0;
+}
+
 bool TcpSocket::ReceiveByte(std::uint8_t& byte, const volatile bool& running)
 {
     while (running) {
@@ -395,17 +409,43 @@ struct MutexGuard {
 };
 } // namespace
 
-MinecraftConnection::MinecraftConnection()
+MinecraftConnection::MinecraftConnection(const bool proxy_enabled)
+    : proxy_enabled_(proxy_enabled)
 {
     send_mutex_ = xSemaphoreCreateRecursiveMutex();
     if (send_mutex_ == nullptr)
         throw std::runtime_error("failed to create send mutex");
+#if CONFIG_MC_PROXY_ENABLE
+    if (proxy_enabled_) mc_proxy::UpstreamStarted();
+#endif
 }
 
 MinecraftConnection::~MinecraftConnection()
 {
+#if CONFIG_MC_PROXY_ENABLE
+    if (proxy_enabled_) mc_proxy::UpstreamEnded();
+#endif
     if (send_mutex_ != nullptr)
         vSemaphoreDelete(send_mutex_);
+}
+
+bool MinecraftConnection::ReadyForChat() const
+{
+    return state_ == State::Play && !UnderPlayerControl();
+}
+
+bool MinecraftConnection::UnderPlayerControl() const
+{
+#if CONFIG_MC_PROXY_ENABLE
+    return proxy_enabled_ && mc_proxy::ClientControls();
+#else
+    return false;
+#endif
+}
+
+void MinecraftConnection::CheckBotControl() const
+{
+    if (UnderPlayerControl()) throw std::runtime_error("Minecraft client controls this account");
 }
 
 const char* MinecraftConnection::StateName() const
@@ -459,6 +499,12 @@ void MinecraftConnection::Connect(const std::string& host, const std::uint16_t p
 void MinecraftConnection::Run(const volatile bool& running)
 {
     while (running) {
+#if CONFIG_MC_PROXY_ENABLE
+        if (proxy_enabled_) {
+            ServiceProxy();
+            if (!socket_.WaitReadable()) continue;
+        }
+#endif
         const Bytes packet = ReceivePacket(running);
         if (packet.empty()) break; // running=false 时 ReceiveSocketVarInt 可能返回空
 
@@ -472,6 +518,95 @@ void MinecraftConnection::Run(const volatile bool& running)
         }
     }
 }
+
+#if CONFIG_MC_PROXY_ENABLE
+void MinecraftConnection::ServiceProxy()
+{
+    if (mc_proxy::ReplayRequested()) {
+        const MutexGuard guard(send_mutex_);
+        if (state_ == State::Play && has_position_)
+            mc_proxy::BeginPlay({x_, y_, z_, yaw_, pitch_});
+    }
+    Bytes packet;
+    for (int n = 0; n < 12 && mc_proxy::NextClientPacket(packet); ++n) {
+        const MutexGuard guard(send_mutex_);
+        if (state_ == State::Play && UnderPlayerControl())
+            ForwardClientPacket(packet);
+    }
+}
+
+void MinecraftConnection::ForwardClientPacket(const Bytes& packet)
+{
+    using namespace PacketId::PlayServerbound;
+    std::size_t offset = 0;
+    int id;
+    Bytes payload;
+    try {
+        id = ReadVarInt(packet, offset);
+        payload = CopyPayload(packet, offset, packet.size() - offset);
+        bool position = id == MovePlayerPos || id == MovePlayerPosRot;
+        bool rotation = id == MovePlayerRot || id == MovePlayerPosRot;
+        if (position || rotation || id == MovePlayerStatusOnly) {
+            if (payload.size() != (position ? 24U : 0U) + (rotation ? 8U : 0U) + 1U) return;
+            const double x = position ? ReadDouble(payload, 0) : x_;
+            const double y = position ? ReadDouble(payload, 8) : y_;
+            const double z = position ? ReadDouble(payload, 16) : z_;
+            const float yaw = rotation ? ReadFloat(payload, position ? 24 : 0) : yaw_;
+            const float pitch = rotation ? ReadFloat(payload, position ? 28 : 4) : pitch_;
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+                !std::isfinite(yaw) || !std::isfinite(pitch) ||
+                std::abs(x) > 3.0e7 || std::abs(y) > 3.0e7 || std::abs(z) > 3.0e7) return;
+            x_ = x;
+            y_ = y;
+            z_ = z;
+            yaw_ = yaw;
+            pitch_ = pitch;
+            on_ground_ = (payload.back() & 1U) != 0;
+            if (position) mc_proxy::TrackPosition(x_, z_);
+        } else if (id == PlayerInput) {
+            if (payload.size() != 1) return;
+            last_player_input_flags_ = payload.front();
+        } else if (id == SetCarriedItem) {
+            if (payload.size() != 2) return;
+            const int slot = ReadInt16(payload, 0);
+            if (slot < 0 || slot > 8) return;
+            held_index_ = static_cast<std::uint8_t>(slot);
+        } else if (id == UseItem || id == UseItemOn || id == 40 /* Player Action */) {
+            std::size_t sequence_offset = 0;
+            (void)ReadVarInt(payload, sequence_offset);
+            if (id == UseItemOn) {
+                sequence_offset += 8;
+                (void)ReadVarInt(payload, sequence_offset);
+                sequence_offset += 14;
+            } else if (id == 40) {
+                sequence_offset += 9;
+            }
+            const std::int32_t sequence = ReadVarInt(payload, sequence_offset);
+            if (sequence >= 0 && sequence < std::numeric_limits<std::int32_t>::max() - 1)
+                sequence_ = std::max(sequence_, sequence);
+        } else if (id == 7 /* Signed Chat Command */ || id == ChatPacket) {
+            std::size_t text_end = 0;
+            const int length = ReadVarInt(payload, text_end);
+            if (length < 0 || static_cast<std::size_t>(length) > payload.size() - text_end)
+                return;
+            text_end += length;
+            if (id == 7) {
+                // The downstream client's signature does not identify the upstream bot.
+                payload.resize(text_end);
+                id = ChatCommand;
+            } else {
+                if (payload.size() - text_end < 17) return;
+                payload.resize(text_end + 8); // Preserve the client's timestamp.
+                AppendInt64(payload, 0);
+                payload.insert(payload.end(), 6, 0); // Signature and last-seen fields.
+            }
+        }
+    } catch (const std::exception&) {
+        return; // A malformed downstream packet must not terminate the bot session.
+    }
+    SendPacket(id, payload);
+}
+#endif
 
 // ── 私有辅助 ─────────────────────────────────────────────────────────────────
 
@@ -502,6 +637,9 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
     if (static_cast<std::size_t>(frame_len) + 16384 >
         heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)) {
         ESP_LOGW(TAG, "[recv] frame %" PRId32 " B exceeds free heap, discarded", frame_len);
+#if CONFIG_MC_PROXY_ENABLE
+        if (proxy_enabled_) mc_proxy::FrameDropped();
+#endif
         socket_.DiscardExact(static_cast<std::size_t>(frame_len), running);
         received_wire_bytes_ += static_cast<std::uint64_t>(frame_len);
         return {0x80, 0x80, 0x01};
@@ -510,6 +648,15 @@ Bytes MinecraftConnection::ReceivePacket(const volatile bool& running)
     Bytes frame;
     socket_.ReceiveExact(frame, static_cast<std::size_t>(frame_len), running);
     received_wire_bytes_ += static_cast<std::uint64_t>(frame_len);
+
+#if CONFIG_MC_PROXY_ENABLE
+    if (proxy_enabled_) {
+        const auto stage = state_ == State::Login ? mc_proxy::Stage::Login :
+                           state_ == State::Configuration ? mc_proxy::Stage::Configuration :
+                           mc_proxy::Stage::Play;
+        mc_proxy::ObserveFrame(stage, compression_threshold_, frame);
+    }
+#endif
 
     // 未启用压缩
     if (compression_threshold_ < 0) return frame;
@@ -610,6 +757,7 @@ void MinecraftConnection::SendConfigurationIdentity()
 void MinecraftConnection::SendChatCommand(const std::string& command)
 {
     const MutexGuard guard(send_mutex_);
+    CheckBotControl();
 
     std::string cmd = command;
     if (!cmd.empty() && cmd[0] == '/') {
@@ -634,6 +782,7 @@ void MinecraftConnection::SendChatCommand(const std::string& command)
 void MinecraftConnection::SendChatMessage(const std::string& message)
 {
     const MutexGuard guard(send_mutex_);
+    CheckBotControl();
 
     Bytes payload;
     AppendString(payload, message);
@@ -659,6 +808,7 @@ void MinecraftConnection::SendMovementTick(const std::uint8_t input_flags,
                                            const float* yaw_deg)
 {
     const MutexGuard guard(send_mutex_);
+    CheckBotControl();
     if (state_ != State::Play || !has_position_) {
         return;
     }
@@ -682,6 +832,7 @@ void MinecraftConnection::StepMove(const double dx, const double dy, const doubl
                                    const bool on_ground, const float* yaw_deg)
 {
     const MutexGuard guard(send_mutex_);
+    CheckBotControl();
     if (!has_position_) return;
 
     x_ += dx;
@@ -689,6 +840,9 @@ void MinecraftConnection::StepMove(const double dx, const double dy, const doubl
     z_ += dz;
     if (yaw_deg != nullptr) yaw_ = *yaw_deg;
     on_ground_ = on_ground;
+#if CONFIG_MC_PROXY_ENABLE
+    if (proxy_enabled_) mc_proxy::TrackPosition(x_, z_);
+#endif
 
     Bytes payload;
     AppendDouble(payload, x_);
@@ -717,6 +871,7 @@ bool MinecraftConnection::GetPosition(double* x, double* y, double* z) const
 void MinecraftConnection::SendUseItem()
 {
     const MutexGuard guard(send_mutex_);
+    CheckBotControl();
 
     Bytes payload;
     AppendVarInt(payload, 0);            // hand：主手
@@ -735,6 +890,7 @@ void MinecraftConnection::SendUseItemOn(const std::int32_t bx, const std::int32_
                                         const std::int32_t bz, const std::int32_t face)
 {
     const MutexGuard guard(send_mutex_);
+    CheckBotControl();
 
     Bytes payload;
     AppendVarInt(payload, 0);                        // hand：主手
@@ -840,6 +996,7 @@ bool MinecraftConnection::HandleEntityPacket(const std::int32_t pid, const Bytes
 MinecraftConnection::AttackOutcome MinecraftConnection::AttackNearest()
 {
     const MutexGuard guard(send_mutex_);
+    CheckBotControl();
     AttackOutcome outcome{false, 0, 0.0};
     if (!has_position_) return outcome;
 
@@ -1247,6 +1404,7 @@ void MinecraftConnection::SendHoldSlot(const std::uint8_t slot)
 {
     if (slot > 8) return;
     const MutexGuard guard(send_mutex_);
+    CheckBotControl();
     Bytes payload;
     AppendInt16(payload, slot);
     SendPacket(PacketId::PlayServerbound::SetCarriedItem, payload);
@@ -1319,7 +1477,7 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
         SendPacket(PacketId::PlayServerbound::KeepAlive, payload);
         ++keepalive_count_;
         ESP_LOGI(TAG, "[play] KeepAlive %" PRId64 " replied; rcvd %" PRIu64 " KiB; pings %" PRIu64,
-                 id, received_wire_bytes_ / 1024ULL, ping_count_);
+                 id, received_wire_bytes_ / std::uint64_t{1024}, ping_count_);
         return;
     }
     if (pid == PacketId::PlayClientbound::Ping) {
@@ -1376,6 +1534,9 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
             yaw_   = (rel & 0x08) ? yaw_ + pyaw : pyaw;
             pitch_ = (rel & 0x10) ? pitch_ + ppitch : ppitch;
             has_position_ = true;
+#if CONFIG_MC_PROXY_ENABLE
+            if (proxy_enabled_) mc_proxy::TrackPosition(x_, z_);
+#endif
         }
 
         // Bot 控制阶段的原版顺序：先以 PosRot 回报落点，再 Accept。
@@ -1391,7 +1552,8 @@ void MinecraftConnection::HandlePlay(const std::int32_t pid, const Bytes& pkt,
             // airborne，随后空闲 tick 又没有位置包，Grim 会把首次步行按空中
             // 加速度（0.0196）预测，而客户端实际发送地面首步（0.098）。
             confirm.push_back(on_ground_ ? 0x01 : 0x00);
-            SendPacket(PacketId::PlayServerbound::MovePlayerPosRot, confirm);
+            if (!UnderPlayerControl())
+                SendPacket(PacketId::PlayServerbound::MovePlayerPosRot, confirm);
 
             Bytes resp;
             AppendVarInt(resp, tp_id);

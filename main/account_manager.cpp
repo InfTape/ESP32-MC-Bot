@@ -12,6 +12,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mc_protocol.hpp"
+#include "mc_proxy.hpp"
 #include "nvs.h"
 #include "sdkconfig.h"
 
@@ -114,7 +115,7 @@ void AccountTask(void* arg)
         try {
             ESP_LOGI(TAG, "account %u connecting as %s",
                      static_cast<unsigned>(account), username.c_str());
-            mc::MinecraftConnection conn;
+            mc::MinecraftConnection conn(mc_proxy::ForAccount(account));
             conn.Connect(CONFIG_MC_HOST,
                          static_cast<std::uint16_t>(CONFIG_MC_PORT),
                          username, password);

@@ -15,6 +15,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "sdkconfig.h"
 
 namespace mc {
 
@@ -57,6 +58,7 @@ public:
 
     /// 发送全部字节（循环直到完成）
     void SendAll(const Bytes& bytes);
+    bool WaitReadable();
 
     /// 接收 1 字节；running=false 时提前返回 false
     bool ReceiveByte(std::uint8_t& byte, const volatile bool& running);
@@ -82,7 +84,7 @@ private:
 
 class MinecraftConnection {
 public:
-    MinecraftConnection();
+    explicit MinecraftConnection(bool proxy_enabled = false);
     ~MinecraftConnection();
 
     /// 握手 + Login Start，完成后可调用 Run()
@@ -180,7 +182,8 @@ public:
     void RequestDisconnect() { socket_.Shutdown(); }
 
     /// 仅在 Play 状态下允许注入聊天/指令（其他状态发出会被服务器判为协议错误）
-    bool ReadyForChat() const { return state_ == State::Play; }
+    bool ReadyForChat() const;
+    bool UnderPlayerControl() const;
 
     /// 首个 Synchronize Player Position 解析成功后为 true（移动的前提）
     bool HasPosition() const { return has_position_; }
@@ -199,6 +202,11 @@ private:
     Bytes         ReceivePacket(const volatile bool& running);
     void          SendPacket(std::int32_t packet_id, const Bytes& payload = {});
     void          SendConfigurationIdentity();
+    void          CheckBotControl() const;
+#if CONFIG_MC_PROXY_ENABLE
+    void          ServiceProxy();
+    void          ForwardClientPacket(const Bytes& packet);
+#endif
 
 
 
@@ -216,6 +224,7 @@ private:
     enum class State { Login, Configuration, Play };
 
     TcpSocket     socket_;
+    const bool    proxy_enabled_;
     // volatile：Run() 所在任务写、控制任务读（ReadyForChat / HasPosition 门禁）
     volatile State state_                = State::Login;
     volatile bool has_position_          = false;

@@ -678,6 +678,9 @@ void http_server_start()
     // HTTPD reserves three sockets internally. Leave room for two Minecraft
     // sessions and one accept descriptor within LWIP's default 10 sockets.
     config.max_open_sockets = 4;
+#if CONFIG_MC_PROXY_ENABLE
+    config.max_open_sockets -= 2;  // Proxy listener and one Minecraft client.
+#endif
     config.max_uri_handlers = 24;
 
     httpd_handle_t server = nullptr;

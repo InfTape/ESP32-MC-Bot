@@ -1,0 +1,269 @@
+import json
+import pathlib
+import random
+import select
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import zlib
+
+PORT = 0
+THRESHOLD = 32
+
+
+def vint(number):
+    number &= 0xFFFFFFFF
+    result = bytearray()
+    while number > 127:
+        result.append((number & 127) | 128)
+        number >>= 7
+    result.append(number)
+    return bytes(result)
+
+
+def text(value):
+    data = value.encode()
+    return vint(len(data)) + data
+
+
+def exact(sock, size):
+    result = bytearray()
+    while len(result) < size:
+        data = sock.recv(size - len(result))
+        if not data:
+            raise EOFError("peer disconnected")
+        result.extend(data)
+    return bytes(result)
+
+
+def number(reader):
+    value = 0
+    for shift in range(0, 35, 7):
+        byte = reader(1)[0]
+        value |= (byte & 127) << shift
+        if byte < 128:
+            return value
+    raise ValueError("excessive varint")
+
+
+def split(data):
+    offset = 0
+
+    def reader(size):
+        nonlocal offset
+        value = data[offset:offset + size]
+        offset += size
+        return value
+
+    return number(reader), data[offset:]
+
+
+def wire(packet_id, data=b"", compression=THRESHOLD):
+    plain = vint(packet_id) + data
+    if compression < 0:
+        payload = plain
+    elif len(plain) < compression:
+        payload = b"\0" + plain
+    else:
+        payload = vint(len(plain)) + zlib.compress(plain)
+    return vint(len(payload)) + payload
+
+
+def read(sock, compression=THRESHOLD):
+    data = exact(sock, number(lambda n: exact(sock, n)))
+    if compression >= 0:
+        length, data = split(data)
+        if length:
+            data = zlib.decompress(data)
+            assert len(data) == length
+    return split(data)
+
+
+def expect(sock, packet_id, data=None, compression=THRESHOLD):
+    actual_id, payload = read(sock, compression)
+    assert actual_id == packet_id, (packet_id, actual_id, payload[:12])
+    if data is not None:
+        assert payload == data, (packet_id, len(data), len(payload))
+    return payload
+
+
+def handshake(version, state):
+    return wire(0, vint(version) + text("localhost") + struct.pack(">H", PORT) + vint(state), -1)
+
+
+def client_socket():
+    client = socket.create_connection(("127.0.0.1", PORT), timeout=6)
+    return client
+
+
+def status():
+    with client_socket() as client:
+        client.sendall(handshake(774, 1) + wire(0, compression=-1))
+        raw = expect(client, 0, compression=-1)
+        _, data = split(raw)
+        description = json.loads(data)
+        payload = b"12345678"
+        client.sendall(wire(1, payload, -1))
+        expect(client, 1, payload, -1)
+        return description
+
+
+def takeover(login, configuration, chunk, expected_x):
+    client = client_socket()
+    client.sendall(handshake(774, 2) + wire(0, text("LocalPlayer") + bytes(16), -1))
+    expect(client, 3, vint(THRESHOLD), -1)
+    expect(client, 2, login)
+    client.sendall(wire(3))
+    for packet_id, payload in configuration:
+        expect(client, packet_id, payload)
+    expect(client, 3)
+    client.sendall(wire(3))
+    expect(client, 48, b"world")
+    expect(client, 92, b"\0\0")
+    teleport = expect(client, 70)
+    teleport_id, position = split(teleport)
+    assert teleport_id == 0
+    assert struct.unpack_from(">d", position)[0] == expected_x
+    expect(client, 38, b"\x0d" + bytes(4))
+    expect(client, 12, b"")
+    expect(client, 44, chunk)
+    expect(client, 11, b"\x01")
+    client.sendall(wire(0, b"\0") + wire(10, struct.pack(">f", 1)) + wire(43))
+    return client
+
+
+def wait_ready():
+    for _ in range(30):
+        time.sleep(0.05)
+        if "ready for takeover" in status()["description"]["text"]:
+            return
+    raise AssertionError("bot session did not become ready again")
+
+
+def run(upstream_server, command):
+    upstream, _ = upstream_server.accept()
+    with upstream:
+        upstream.settimeout(6)
+        expect(upstream, 0, compression=-1)
+        expect(upstream, 0, compression=-1)
+        upstream.sendall(wire(3, vint(THRESHOLD), -1))
+        login = bytes(range(16)) + text("FixtureBot") + b"\0"
+        upstream.sendall(wire(2, login))
+        expect(upstream, 3)
+        expect(upstream, 2)
+        expect(upstream, 0)
+
+        upstream.sendall(wire(14, b"\0"))
+        expect(upstream, 7, b"\0")
+        configuration = [(7, b"registry" * 70), (12, b"feature"), (13, b"tags")]
+        upstream.sendall(b"".join(wire(*packet) for packet in configuration) + wire(3))
+        expect(upstream, 3)
+        position = struct.pack(">ddddddffi", 1.5, 64, 2.5, 0, 0, 0, 0, 0, 0)
+        chunk = struct.pack(">ii", 0, 0) + b"\0\0" + bytes(127000)
+        delta = struct.pack(">q", (1 << 38) | (2 << 12) | 64) + vint(1)
+        upstream.sendall(wire(48, b"world") + wire(70, b"\x11" + position)
+                         + wire(12) + wire(44, chunk) + wire(11, b"\x01") + wire(8, delta))
+        expect(upstream, 43)
+        expect(upstream, 8)
+        expect(upstream, 30)
+        expect(upstream, 0, b"\x11")
+        expect(upstream, 10)
+
+        with socket.socket() as unauthorized:
+            unauthorized.bind(("127.0.0.2", 0))
+            unauthorized.settimeout(6)
+            unauthorized.connect(("127.0.0.1", PORT))
+            assert unauthorized.recv(1) == b""
+
+        assert "ready for takeover" in status()["description"]["text"]
+        with client_socket() as obsolete:
+            obsolete.sendall(handshake(773, 2) + wire(0, text("OldClient") + bytes(16), -1))
+            assert b"1.21.11" in expect(obsolete, 0, compression=-1)
+
+        with takeover(login, configuration, chunk, 1.5) as client:
+            expect(client, 8, delta)
+            assert command() == "blocked"
+            keepalive = struct.pack(">q", 123456789)
+            upstream.sendall(wire(43, keepalive) + wire(119, b'live-update' * 9))
+            expect(upstream, 27, keepalive)
+            expect(client, 43, keepalive)
+            expect(client, 119, b'live-update' * 9)
+            client.sendall(wire(27, keepalive))
+            movement = struct.pack(">dddffB", 5.5, 64, 2.5, 90, 5, 1)
+            frame = wire(30, movement)
+            client.sendall(frame[:4])
+            time.sleep(0.08)
+            client.sendall(frame[4:])
+            expect(upstream, 30, movement)
+
+        wait_ready()
+        assert command() == "sent"
+        expect(upstream, 6, text("fixture"))
+        with takeover(login, configuration, chunk, 5.5) as client:
+            expect(client, 8, delta)
+            data = random.Random(74).randbytes(550 * 1024)
+            upstream.sendall(wire(119, data))
+            assert client.recv(1) == b""
+            upstream.sendall(wire(43, b"bot-aliv"))
+            expect(upstream, 27, b"bot-aliv")
+        wait_ready()
+
+        with takeover(login, configuration, chunk, 5.5) as client:
+            expect(client, 8, delta)
+            upstream.sendall(wire(116))
+            assert client.recv(1) == b""
+            expect(upstream, 15)
+            upstream.sendall(wire(4, b"reconfig"))
+            expect(upstream, 4, b"reconfig")
+
+        print("PASS: source IP, protocol gate, configuration/large-chunk replay, bidirectional relay,"
+              " takeover/rejoin, congestion recovery, and upstream reconfiguration")
+
+
+def main():
+    global PORT
+    fixture = pathlib.Path(__file__).resolve().parent / "proxy_host"
+    root = fixture.parents[1]
+    with tempfile.TemporaryDirectory() as directory:
+        binary = pathlib.Path(directory) / "proxy_fixture"
+        sources = [root / "main" / name for name in (
+            "mc_proxy.cpp", "mc_protocol.cpp", "slot_reader.cpp", "text_component.cpp"
+        )]
+        subprocess.run([
+            "g++", "-std=c++20", "-O2", "-pthread", "-Wall", "-Wextra",
+            "-I", str(root / "main"), "-I", str(fixture),
+            *map(str, sources), str(fixture / "host_main.cpp"), "-lz", "-o", str(binary)
+        ], check=True)
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            PORT = reservation.getsockname()[1]
+        with socket.socket() as server, tempfile.TemporaryFile(mode="w+") as log:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            server.settimeout(6)
+            process = subprocess.Popen(
+                [str(binary), str(server.getsockname()[1]), str(PORT)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True,
+            )
+
+            def command():
+                process.stdin.write("fixture\n")
+                process.stdin.flush()
+                assert select.select([process.stdout], [], [], 6)[0], "bot control did not respond"
+                return process.stdout.readline().strip()
+
+            try:
+                run(server, command)
+            except BaseException:
+                log.seek(0)
+                print(log.read())
+                raise
+            finally:
+                process.terminate()
+                process.wait(timeout=4)
+
+
+if __name__ == "__main__":
+    main()

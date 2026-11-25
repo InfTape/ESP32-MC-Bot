@@ -9,6 +9,7 @@ idf_component_register(
         "http_server.cpp"
         "log_buffer.cpp"
         "slot_reader.cpp"
+        "mc_proxy.cpp"
     INCLUDE_DIRS
         "."
     # 网页控制台与方块映射表（NUL 结尾文本，经 _binary_*_start 引用）

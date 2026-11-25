@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 #include "http_server.hpp"
 #include "log_buffer.hpp"
+#include "mc_proxy.hpp"
 #include "network_init.hpp"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
@@ -78,6 +79,9 @@ extern "C" void app_main(void)
              ip_addr.c_str(), CONFIG_MC_HTTP_PORT);
 #endif
 
+#if CONFIG_MC_PROXY_ENABLE
+    mc_proxy::Start(ip_addr);
+#endif
     account_manager::StartTasks();
     xTaskCreate(monitor_task, "monitor", 4096, nullptr, 2, nullptr);
     ESP_LOGI(TAG, "Account tasks started");

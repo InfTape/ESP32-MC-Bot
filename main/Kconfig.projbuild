@@ -97,4 +97,33 @@ menu "Minecraft AFK 配置"
 
     endif # MC_HTTP_ENABLE
 
+    config MC_PROXY_ENABLE
+        bool "启用 Minecraft 局域网接管代理"
+        depends on SPIRAM
+        default n
+        help
+            允许一个 Java 1.21.11 客户端接管已进入游戏的指定挂机账号。
+            代理使用 PSRAM 缓存配置和附近区块。
+
+    if MC_PROXY_ENABLE
+
+        config MC_PROXY_PORT
+            int "Minecraft 代理 TCP 端口"
+            range 1 65535
+            default 25565
+
+        config MC_PROXY_ACCOUNT
+            int "允许接管的账号槽（1 或 2）"
+            range 1 2
+            default 1
+
+        config MC_PROXY_CLIENT_IPV4
+            string "允许接管的客户端 IPv4 地址"
+            default ""
+            help
+                填写运行 Minecraft 客户端的电脑在局域网中的 IPv4 地址。
+                地址留空或无效时不启动监听。
+
+    endif # MC_PROXY_ENABLE
+
 endmenu
