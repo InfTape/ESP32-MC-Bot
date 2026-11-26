@@ -9,6 +9,8 @@
 //   - 帧大小上限由 Kconfig CONFIG_MC_MAX_FRAME_LENGTH 决定
 
 #include <cstdint>
+#include <functional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +26,7 @@ using Bytes = std::vector<std::uint8_t>;
 
 // 协议版本（Minecraft Java 1.21.11）
 inline constexpr std::int32_t kProtocolVersion = 774;
+inline constexpr std::int32_t kViewDistance = 4;
 
 // ── 编码工具函数 ──────────────────────────────────────────────────────────────
 
@@ -36,13 +39,18 @@ void AppendDouble(Bytes& output, double value);
 
 // ── 解码工具函数 ──────────────────────────────────────────────────────────────
 
-std::int32_t ReadVarInt(const Bytes& input, std::size_t& offset);
+std::int32_t ReadVarInt(std::span<const std::uint8_t> input, std::size_t& offset);
 std::int16_t ReadInt16(const Bytes& input, std::size_t offset);
 std::int32_t ReadInt32(const Bytes& input, std::size_t offset);
 std::int64_t ReadInt64(const Bytes& input, std::size_t offset);
 float        ReadFloat(const Bytes& input, std::size_t offset);
 double       ReadDouble(const Bytes& input, std::size_t offset);
 Bytes CopyPayload(const Bytes& packet, std::size_t offset, std::size_t length);
+
+/// Decode complete 16×16 layers of a Level Chunk With Light payload.
+/// y0 is clamped to the chunk's vertical bounds.
+bool DecodeChunkSlab(std::span<const std::uint8_t> payload, int& y0,
+                     std::span<std::uint16_t> states);
 
 // ── TCP socket 抽象（lwIP POSIX 兼容层）──────────────────────────────────────
 
@@ -98,7 +106,7 @@ private:
 
 class MinecraftConnection {
 public:
-    explicit MinecraftConnection(bool proxy_enabled = false);
+    explicit MinecraftConnection(bool proxy_enabled = false, std::size_t account = 0);
     ~MinecraftConnection();
 
     /// 握手 + Login Start，完成后可调用 Run()
@@ -106,7 +114,7 @@ public:
                  const std::string& username, const std::string& auth_password = {});
 
     /// 主循环，阻塞直到 running=false 或服务器断开
-    void Run(const volatile bool& running);
+    void Run(const volatile bool& running, const std::function<void()>& on_join = {});
 
     // ── 控制/观测接口（供 bot_control 从其他任务调用）────────────────────────
     // SendChat* 内部经 SendPacket 的发送互斥锁串行化，可与 Run() 所在任务并发；

@@ -3,220 +3,550 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ESP32-MC-Bot 控制台</title>
+<title>MC Bot 控制中心</title>
 <style>
-:root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--fg:#1c1e21;--muted:#65707d;--line:#e3e6ea;--accent:#2e7d32;--danger:#c62828}
-@media(prefers-color-scheme:dark){:root{--bg:#14161a;--card:#1d2126;--fg:#e8eaed;--muted:#9aa4af;--line:#2c3138;--accent:#66bb6a;--danger:#ef5350}}
+:root{
+  color-scheme:dark;
+  --bg:#111619;--panel:#1a2125;--line:#313c41;--surface:#131a1e;
+  --button:#232c31;--fg:#e9efee;--muted:#a4b2b6;--accent:#a3d9b2;
+  --accent-soft:#23392e;--danger:#f1a19c;--danger-soft:#3c282b;
+  --mono:ui-monospace,"Cascadia Code",Consolas,monospace;
+}
 *{box-sizing:border-box}
-body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif}
-main{max-width:560px;margin:0 auto;display:grid;gap:12px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
-h1{font-size:18px;margin:0}
-h1 small{color:var(--muted);font-weight:400;font-size:12px;margin-left:8px}
-dl{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:0}
-dt{color:var(--muted)}
-dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-#st{font-weight:600}
-.row{display:flex;gap:8px;margin-top:8px}
-input:not([type="checkbox"]),select{flex:1;min-width:0;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:inherit}
-button{padding:8px 14px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;cursor:pointer;white-space:nowrap}
-button.warn{background:var(--danger)}
-.check{display:flex;align-items:center;gap:6px;color:var(--muted);white-space:nowrap;cursor:pointer;user-select:none}
-.check input{appearance:auto;flex:0 0 auto;width:18px;height:18px;min-width:18px;margin:0;padding:0;accent-color:var(--accent);cursor:pointer}
-#msg{min-height:1.2em;color:var(--muted);font-size:13px;margin:10px 0 0;overflow-wrap:anywhere}
-details{color:var(--muted);font-size:13px;margin-top:10px}
-#log,#dlog{height:180px;overflow-y:auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:12.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
-#dlog{height:220px;color:var(--muted)}
-.cardtitle{font-size:13px;color:var(--muted);margin:0 0 8px}
-.invgrid{display:grid;grid-template-columns:repeat(9,1fr);gap:4px;margin-top:6px}
-.invgrid.small{grid-template-columns:repeat(9,1fr)}
-.cell{position:relative;aspect-ratio:1;border:1px solid var(--line);border-radius:6px;background:var(--bg);font-size:9px;line-height:1.15;padding:2px 3px;overflow:hidden;color:var(--muted);overflow-wrap:anywhere}
-.cell.filled{color:var(--fg)}
-.cell .cnt{position:absolute;right:3px;bottom:1px;font-weight:700;font-size:11px;color:var(--fg)}
-.cell.held{border:2px solid var(--accent)}
-#hotbar .cell{cursor:pointer}
-.invlabel{font-size:11px;color:var(--muted);margin:8px 0 0}
-#log .in{color:var(--muted)}
-#log .err{color:var(--danger)}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+h1,h2,h3,p,dl,dd{margin:0}
+h1{font-size:25px;letter-spacing:-.04em;line-height:1.2}
+h2{font-size:15px;font-weight:660}
+h3{font-size:12px;font-weight:600;color:var(--muted)}
+small,.muted{font-size:12px;color:var(--muted)}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+button,input,select{font:inherit;color:inherit;min-width:0}
+button{min-height:36px;padding:6px 12px;border:1px solid var(--line);border-radius:7px;background:var(--button);cursor:pointer}
+button:hover{background:#2b3b34;border-color:#638071}
+button:disabled{opacity:.6;cursor:default}
+button.primary{background:var(--accent);border-color:var(--accent);color:#13251b;font-weight:700}
+button.primary:hover{background:#b8e8c5}
+button.warn{color:var(--danger);background:var(--danger-soft);border-color:#5d3d41}
+input,select{border:1px solid var(--line);border-radius:7px;padding:7px 10px;background:var(--surface)}
+input[type=checkbox]{accent-color:#83c697}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.topbar{position:sticky;top:0;z-index:4;min-height:64px;padding:9px 24px;display:flex;align-items:center;justify-content:space-between;gap:16px;background:#171e22;border-bottom:1px solid var(--line)}
+.brand,.top-right{display:flex;align-items:center;gap:12px;min-width:0}
+.brand strong,.brand small{display:block;white-space:nowrap}
+.brand strong{font-size:14px;line-height:1.15;letter-spacing:.07em}
+.brand small{font-size:11px;line-height:1.15;margin-top:5px}
+.brand-mark{display:grid;grid-template-columns:repeat(2,6px);grid-template-rows:repeat(2,6px);gap:3px;place-content:center;width:34px;height:34px;flex:none;border-radius:8px;background:var(--accent)}
+.brand-mark i{border:1px solid #264638;border-radius:1px}
+.brand-mark i:first-child,.brand-mark i:last-child{background:#264638}
+.connection{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px;white-space:nowrap}
+.connection i{width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+.connection[data-state=online]{color:var(--accent)}
+.connection[data-state=online] i{box-shadow:0 0 0 3px #a3d9b21a}
+.connection[data-state=pending]{color:#e8cd94}
+.top-right select{max-width:220px;min-height:36px}
+.shell{display:grid;grid-template-columns:190px minmax(0,1fr);min-height:calc(100dvh - 64px)}
+.nav{padding:18px 12px;border-right:1px solid #283338;background:#141a1e}
+.nav ul{display:grid;gap:5px;position:sticky;top:82px;list-style:none;margin:0;padding:0}
+.nav a{display:flex;align-items:center;gap:11px;min-height:43px;padding:7px 12px;border:1px solid transparent;border-radius:7px;color:var(--muted);text-decoration:none;font-weight:530}
+.nav a:hover{background:#202a2a;color:var(--fg)}
+.nav a[aria-current=page]{border-color:#354d40;background:var(--accent-soft);color:var(--accent)}
+.nav-icon{width:18px;text-align:center;font-size:17px;font-weight:500;line-height:1}
+.main{width:100%;max-width:1710px;min-width:0;margin:0 auto;padding:22px clamp(16px,2vw,32px) 36px}
+.heading{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:16px}
+.target{color:var(--muted);max-width:65%;overflow-wrap:anywhere;font-size:12px}
+.stats{display:grid;grid-template-columns:1fr 1.52fr 1fr 1fr;gap:10px;margin-bottom:14px}
+.stat{min-width:0;padding:11px 14px;border-radius:8px;background:var(--panel);border:1px solid var(--line)}
+.stat dt{color:var(--muted);font-size:12px}
+.stat dd{margin-top:5px;font-size:17px;font-weight:650;overflow-wrap:anywhere}
+.stat dd.mono{font-size:15px}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,330px);gap:14px;align-items:start}
+.stack,.settings{display:grid;gap:14px;min-width:0}
+.card{min-width:0;overflow:hidden;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.panel-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:50px;padding:8px 14px;border-bottom:1px solid var(--line)}
+.panel-head button{min-height:32px}
+.row,.fieldrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.fieldrow{justify-content:space-between}
+.body,.hotbar{padding:12px 14px}
+.viewport-stage{position:relative;height:clamp(330px,41dvh,560px);isolation:isolate;overflow:hidden;background:radial-gradient(ellipse at 50% 40%,#223635,#162125 69%,#131c20)}
+.viewport-stage::before{content:"";position:absolute;inset:0;z-index:-1;background:radial-gradient(circle,#90b5a735 0 1px,transparent 1px) 0 0/19px 19px;mask-image:radial-gradient(ellipse at center,#000,transparent 82%)}
+#v3{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
+.map-badge{position:absolute;left:12px;top:12px;pointer-events:none;max-width:calc(100% - 70px);padding:5px 8px;background:#131d21e8;color:#c4d3d0;border:1px solid #40534f;border-radius:6px;font:11px/1.4 var(--mono)}
+.map-badge:empty{display:none}
+.map-tools{position:absolute;right:10px;top:10px;display:grid;gap:5px}
+.map-tools button{width:36px;min-height:35px;padding:0;font-size:18px;background:#1b2529eb}
+.map-tools button:hover{background:#2b3b34}
+.viewport-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 12px;padding:7px 12px;border-block:1px solid var(--line)}
+.viewport-foot button{min-height:29px;padding:2px 8px;font-size:12px}
+.axis-tools{display:flex;gap:5px}
+.hotbar .invgrid{max-width:480px;margin:8px auto 0}
+.fieldrow input{width:72px;text-align:center;padding-inline:8px}
+.direction{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:10px auto;max-width:216px}
+.direction button{font-weight:600;padding:4px}
+.direction .origin{display:grid;place-content:center;color:#74878a;font-size:18px}
+.actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.actions button{padding-inline:2px}
+#msg,.form-msg{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+#msg{margin-top:10px;min-height:33px;padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface)}
+.invgrid{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:4px;margin-top:6px}
+#armor{grid-template-columns:repeat(5,minmax(0,1fr));max-width:176px;margin:6px 0 10px}
+.cell{position:relative;display:grid;place-items:center;aspect-ratio:1;min-height:0;min-width:0;overflow:hidden;padding:0;border:1px solid #3b474a;border-radius:5px;background:#141b20;color:#9baeb2;font-size:10px}
+.cell.held{border-color:var(--accent);background:#26382f;box-shadow:inset 0 0 0 1px var(--accent)}
+.cell-icon{display:block;width:72%;height:72%;image-rendering:pixelated}
+.cell .fallback{max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center}
+.cell .cnt{position:absolute;right:3px;bottom:1px;color:#fff;font:bold 10px/1.2 var(--mono);text-shadow:0 1px 3px #000,1px 1px #000}
+.term{margin-top:14px}
+.tabs{display:flex;gap:4px;flex-wrap:wrap}
+.tabs button{background:transparent;border-color:transparent;color:var(--muted);padding:3px 9px;font-size:12px}
+.tabs button[aria-selected=true]{background:var(--accent-soft);color:var(--accent);border-color:#3b5346}
+.terminal{height:140px;overflow:auto;padding:9px 14px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--surface);color:#b6c7c9;font:12px/1.65 var(--mono)}
+.terminal .err{color:var(--danger)}
+.terminal .in{color:var(--accent)}
+.composer{display:flex;gap:7px;padding:9px 12px;border-top:1px solid var(--line)}
+.composer input{flex:1;min-width:70px}
+.composer button{white-space:nowrap}
+.settings{grid-template-columns:repeat(2,minmax(0,1fr));max-width:1100px;align-items:start}
+.settings .body{display:grid;gap:12px}
+.form-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.server-fields{grid-template-columns:minmax(0,1fr) 100px}
+.field{display:grid;gap:5px;min-width:0;color:var(--muted);font-size:12px}
+.field input{width:100%;color:var(--fg);font-size:14px}
+.check{display:flex;align-items:center;gap:4px;color:var(--muted)}
+.manage-list{display:grid;gap:8px;list-style:none;margin:0;padding:0}
+.manage-entry{display:grid;gap:9px;min-width:0;padding:10px 11px;background:var(--surface);border:1px solid var(--line);border-radius:8px}
+.manage-entry.is-default{border-color:#476655}
+.entry-title{display:flex;flex-wrap:wrap;align-items:center;gap:5px 9px;min-width:0}
+.entry-title strong{overflow-wrap:anywhere}
+.entry-title .pill{font-size:11px;padding:2px 6px;border:1px solid var(--line);border-radius:4px;color:var(--muted)}
+.entry-title .pill.active{color:var(--accent);background:var(--accent-soft);border-color:#43604f}
+.entry-title small{margin-left:auto}
+.entry-actions button{min-height:31px;padding:4px 8px;font-size:12px}
+.entry-actions button.warn{margin-left:auto}
+.account-editor{display:grid;gap:10px;border-top:1px solid var(--line);padding-top:12px}
+.account-editor h3,.server-history h3{color:var(--fg);font-size:13px}
+.server-history{border-top:1px solid var(--line)}
+.server-history .manage-entry{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.server-history button{min-height:30px;white-space:nowrap;font-size:12px}
+.server-history .mono,#serverCurrent{min-width:0;overflow-wrap:anywhere}
+#serverCurrent{max-width:64%;text-align:right}
+details{border-top:1px solid var(--line);padding:10px 14px;color:var(--muted)}
+summary{cursor:pointer}
+details .row{margin-top:8px}
+.detail{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:8px 14px}
+.detail dt{color:var(--muted)}
+.detail dd{font-family:var(--mono);text-align:right;overflow-wrap:anywhere}
+.detail-card{max-width:880px}
+#ckcol{height:auto;max-height:46vh;border-top:1px solid var(--line)}
+@media(max-width:1160px){.shell{grid-template-columns:166px minmax(0,1fr)}.grid{grid-template-columns:minmax(0,1fr) minmax(260px,292px)}}
+@media(max-width:930px){.shell{display:block}.topbar{position:static}.nav{position:sticky;top:0;z-index:4;padding:5px 12px;border-right:0;border-bottom:1px solid var(--line)}.nav ul{grid-template-columns:repeat(4,minmax(0,1fr));max-width:620px;margin:auto;gap:3px}.nav a{justify-content:center;padding:5px;min-height:37px;gap:6px}.main{padding-top:16px}}
+@media(max-width:700px){.grid,.settings{grid-template-columns:minmax(0,1fr)}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.viewport-stage{height:clamp(275px,68vw,380px)}.stack{grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}.topbar{padding-inline:12px}.top-right{gap:8px}.top-right select{max-width:150px}.panel-head{padding-inline:11px}}
+@media(max-width:460px){.main{padding-inline:12px}.topbar{gap:7px}.brand{gap:7px}.top-right select{width:108px;font-size:12px}.connection{font-size:11px;gap:4px}.connection i{width:6px;height:6px}.nav-icon{display:none}.nav a{font-size:12px}.stack{grid-template-columns:minmax(0,1fr)}.composer{flex-wrap:wrap}.composer input{flex-basis:100%}.target{font-size:11px}.heading h1{font-size:22px}.viewport-foot{font-size:11px}}
+@media(max-width:350px){.brand small{display:none}.top-right select{width:92px}.form-fields{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
 <body>
-<main>
-<div class="card">
-<p class="cardtitle">账号管理（最多两个账号，可同时在线）</p>
-<div class="row">
-<select id="accountSelect" onchange="switchAccount()"></select>
-<button onclick="accountConnect()">登录</button>
-<button class="warn" onclick="accountDisconnect()">退出</button>
+<header class="topbar">
+  <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+    <div><strong>MC BOT</strong><small>ESP32 控制中心</small></div>
+  </div>
+  <div class="top-right">
+    <div id="connectionBadge" class="connection" role="status" data-state="pending"><i aria-hidden="true"></i><span id="st">连接中…</span></div>
+    <select id="accountSelect" aria-label="切换账号" onchange="switchAccount()"><option>账号加载中</option></select>
+  </div>
+</header>
+<div class="shell">
+  <nav class="nav" aria-label="控制台导航"><ul>
+    <li><a href="#control" data-page="control" aria-current="page"><span class="nav-icon" aria-hidden="true">▦</span>实时控制</a></li>
+    <li><a href="#world" data-page="world"><span class="nav-icon" aria-hidden="true">◇</span>世界详情</a></li>
+    <li><a href="#config" data-page="config"><span class="nav-icon" aria-hidden="true">⚙</span>账号与服务器</a></li>
+    <li><a href="#device" data-page="device"><span class="nav-icon" aria-hidden="true">▤</span>设备诊断</a></li>
+  </ul></nav>
+  <main class="main">
+    <section id="page-control" aria-labelledby="controlTitle">
+      <div class="heading"><h1 id="controlTitle">实时控制</h1><p id="target" class="target mono">–</p></div>
+      <dl class="stats">
+        <div class="stat"><dt>当前账号</dt><dd id="who">–</dd></div>
+        <div class="stat"><dt>玩家坐标 X / Y / Z</dt><dd class="mono" id="pos">–</dd></div>
+        <div class="stat"><dt>当前动作</dt><dd id="act">–</dd></div>
+        <div class="stat"><dt>在线时长</dt><dd class="mono" id="up">–</dd></div>
+      </dl>
+      <div class="grid">
+        <section class="card" aria-labelledby="worldTitle">
+          <div class="panel-head"><h2 id="worldTitle">世界视图</h2><div class="row"><button onclick="v3resetCamera()">重置视角</button><button onclick="v3load()">刷新区块</button></div></div>
+          <div class="viewport-stage">
+            <canvas id="v3" width="896" height="380" aria-label="玩家周围区块的三维视图"></canvas>
+            <span class="map-badge" id="v3area"></span>
+            <div class="map-tools" aria-label="地图视角">
+              <button onclick="v3rot(1)" aria-label="旋转 90 度" title="旋转 90 度">↻</button>
+              <button onclick="v3zoom(1.25)" aria-label="放大" title="放大">+</button>
+              <button onclick="v3zoom(0.8)" aria-label="缩小" title="缩小">−</button>
+            </div>
+          </div>
+          <div class="viewport-foot"><p id="v3info" class="muted" role="status">等待区块数据…</p>
+            <div class="axis-tools"><button onclick="v3shift(-8)">Y−8</button><button onclick="v3shift(8)">Y+8</button></div>
+          </div>
+          <div class="hotbar"><div class="fieldrow"><h3>快捷栏</h3><small id="held">主手未同步</small></div>
+            <div class="invgrid" id="hotbar"></div>
+          </div>
+        </section>
+        <aside class="stack" aria-label="移动与背包">
+          <section class="card" aria-labelledby="controlsTitle">
+            <div class="panel-head"><h2 id="controlsTitle">移动与交互</h2></div>
+            <div class="body">
+              <div class="fieldrow"><label for="dist" class="muted">移动距离 / 格</label><input id="dist" value="1" inputmode="decimal"></div>
+              <div class="direction">
+                <span></span><button onclick="walk('north')">↑ 北</button><span></span>
+                <button onclick="walk('west')">← 西</button><span class="origin" aria-hidden="true">·</span><button onclick="walk('east')">东 →</button>
+                <span></span><button onclick="walk('south')">↓ 南</button>
+              </div>
+              <div class="actions"><button onclick="doJump()">跳跃</button><button onclick="doUse()" title="右键使用">使用</button><button onclick="doAttack()" title="左键攻击">攻击</button></div>
+              <p id="msg" role="status">等待操作</p>
+            </div>
+          </section>
+          <section class="card" aria-labelledby="inventoryTitle">
+            <div class="panel-head"><h2 id="inventoryTitle">背包</h2><small id="invstate">等待同步</small></div>
+            <div class="body">
+              <h3>装备 / 副手</h3><div id="armor" class="invgrid"></div>
+              <h3>物品栏</h3><div id="maininv" class="invgrid"></div>
+            </div>
+          </section>
+        </aside>
+      </div>
+      <section class="card term" aria-label="聊天与终端">
+        <div class="panel-head">
+          <div class="tabs" role="tablist" aria-label="终端视图">
+            <button type="button" role="tab" id="tab-chat" data-tab="chat" aria-controls="term-chat" aria-selected="true">聊天 / 游戏指令</button>
+            <button type="button" role="tab" id="tab-cli" data-tab="cli" aria-controls="term-cli" aria-selected="false" tabindex="-1">设备命令行</button>
+            <button type="button" role="tab" id="tab-log" data-tab="log" aria-controls="term-log" aria-selected="false" tabindex="-1">设备日志</button>
+          </div>
+          <button id="terminalToggle" type="button" aria-expanded="true" aria-controls="terminalBody">收起</button>
+        </div>
+        <div id="terminalBody">
+          <div id="term-chat" role="tabpanel" aria-labelledby="tab-chat">
+            <div id="chatlog" class="terminal" role="log">发送记录会显示在这里。</div>
+            <div class="composer"><input id="text" maxlength="250" aria-label="聊天内容或游戏指令" placeholder="输入聊天内容或游戏指令" autocomplete="off"><button class="primary" onclick="act('say')">发送聊天</button><button onclick="act('cmd')">发送指令</button></div>
+          </div>
+          <div id="term-cli" role="tabpanel" aria-labelledby="tab-cli" hidden>
+            <div id="log" class="terminal" role="log"></div>
+            <div class="composer"><input id="cli" aria-label="设备命令" placeholder="输入命令，help 查看用法" autocomplete="off" spellcheck="false"><button class="primary" onclick="submitCli()">执行</button></div>
+          </div>
+          <div id="term-log" role="tabpanel" aria-labelledby="tab-log" hidden>
+            <div id="dlog" class="terminal" aria-label="设备日志"></div>
+            <div class="composer"><button onclick="toggleDlog()" id="dlogbtn">暂停</button><button onclick="$('dlog').textContent=''">清屏</button></div>
+          </div>
+        </div>
+      </section>
+    </section>
+    <section id="page-world" aria-labelledby="detailTitle" hidden>
+      <div class="heading"><h1 id="detailTitle">世界详情</h1></div>
+      <section class="card detail-card" aria-labelledby="chunkTitle">
+        <div class="panel-head"><h2 id="chunkTitle">所在区块</h2><button onclick="pollChunk()">刷新</button></div>
+        <dl class="body detail"><dt>区块 / 缓存</dt><dd id="ckmeta">–</dd><dt>脚下 / 脚 / 头</dt><dd id="ckon">–</dd><dt>附近实体</dt><dd id="ent">–</dd></dl>
+        <div class="panel-head"><h2>脚下方块柱</h2></div>
+        <pre id="ckcol" class="terminal"></pre>
+      </section>
+    </section>
+    <section id="page-config" aria-labelledby="configTitle" hidden>
+      <div class="heading"><h1 id="configTitle">账号与服务器</h1></div>
+      <div class="settings">
+        <section class="card" aria-labelledby="accountTitle">
+          <div class="panel-head"><h2 id="accountTitle">账号管理</h2><small id="proxyCurrent">读取默认代理…</small></div>
+          <div class="body">
+            <ul id="accountList" class="manage-list" aria-label="账号列表"><li class="muted">正在读取账号…</li></ul>
+            <p id="proxyHint" class="muted">切换默认代理会重连受影响的在线账号，并结束当前接管。</p>
+            <form id="accountForm" class="account-editor" hidden>
+              <h3 id="accountEditTitle">编辑账号</h3>
+              <div class="form-fields"><label class="field">Minecraft 用户名<input id="accountUser" maxlength="16" pattern="[A-Za-z0-9_]{1,16}" placeholder="输入用户名" required></label>
+                <label class="field">AuthMe 密码<input id="accountPass" type="password" maxlength="64" autocomplete="new-password" placeholder="留空表示不修改"></label></div>
+              <div class="row"><label class="check"><input id="accountEnabled" type="checkbox">启用账号</label><label class="check"><input id="accountAuto" type="checkbox">自动登录</label></div>
+              <div class="row"><button class="primary" type="submit">保存账号</button><button type="button" onclick="closeAccountEditor()">取消</button></div>
+            </form>
+            <p id="accountMsg" class="form-msg" role="status"></p>
+          </div>
+        </section>
+        <section class="card" aria-labelledby="serverTitle">
+          <div class="panel-head"><h2 id="serverTitle">服务器连接</h2><small id="serverCurrent" class="mono">–</small></div>
+          <form id="serverForm" class="body" aria-labelledby="serverTitle">
+            <div class="form-fields server-fields"><label class="field">服务器地址<input id="serverHost" maxlength="253" placeholder="域名或 IP" required></label>
+              <label class="field">端口<input id="serverPort" type="number" inputmode="numeric" min="1" max="65535" step="1" value="25565" required></label></div>
+            <div class="row"><button id="serverSaveBtn" class="primary" type="submit">保存并换服</button><button type="button" class="warn" onclick="reconnect()">断线重连</button></div>
+            <p id="serverMsg" class="form-msg" role="status">两个账号共用此地址。保存后在线账号会重连。</p>
+          </form>
+          <section class="body server-history" aria-labelledby="serverHistoryTitle">
+            <h3 id="serverHistoryTitle">连接历史</h3>
+            <ul id="serverHistory" class="manage-list"><li class="muted">正在读取连接历史…</li></ul>
+          </section>
+          <details id="tokenSettings"><summary>访问令牌</summary><div class="row"><input type="password" id="token" aria-label="访问令牌" autocomplete="off"><button type="button" onclick="saveToken()">保存令牌</button></div></details>
+        </section>
+      </div>
+    </section>
+    <section id="page-device" aria-labelledby="deviceTitle" hidden>
+      <div class="heading"><h1 id="deviceTitle">设备诊断</h1></div>
+      <section class="card detail-card" aria-labelledby="metricsTitle">
+        <div class="panel-head"><h2 id="metricsTitle">运行遥测</h2><button onclick="openDeviceLog()">查看设备日志</button></div>
+        <dl class="body detail">
+          <dt>目标服务器</dt><dd id="server">–</dd><dt>接收流量</dt><dd id="rx">–</dd>
+          <dt>KeepAlive / Ping</dt><dd id="ka">–</dd><dt>可用堆 / 历史最低</dt><dd id="heap">–</dd>
+          <dt>排队序号</dt><dd id="rank">–</dd>
+        </dl>
+      </section>
+    </section>
+  </main>
 </div>
-<div class="row">
-<input id="accountUser" maxlength="16" placeholder="Minecraft 用户名">
-<input id="accountPass" type="password" maxlength="64" placeholder="密码留空表示不修改">
-</div>
-<div class="row">
-<label class="check"><input id="accountEnabled" type="checkbox">启用</label>
-<label class="check"><input id="accountAuto" type="checkbox">启动时自动登录</label>
-<button onclick="accountSave()">保存账号</button>
-</div>
-<p id="accountMsg" class="invlabel"></p>
-</div>
-<div class="card">
-<h1>ESP32-MC-Bot 控制台<small id="who"></small></h1>
-<dl style="margin-top:10px">
-<dt>连接状态</dt><dd id="st">连接设备中…</dd>
-<dt>排队序号</dt><dd id="rank">–</dd>
-<dt>目标服务器</dt><dd id="server">–</dd>
-<dt>坐标</dt><dd id="pos">–</dd>
-<dt>当前动作</dt><dd id="act">–</dd>
-<dt>附近实体</dt><dd id="ent">–</dd>
-<dt>设备在线时长</dt><dd id="up">–</dd>
-<dt>接收流量</dt><dd id="rx">–</dd>
-<dt>KeepAlive / Ping</dt><dd id="ka">–</dd>
-<dt>可用堆 / 历史最低</dt><dd id="heap">–</dd>
-</dl>
-</div>
-<div class="card">
-<div class="row"><input id="text" maxlength="250" placeholder="聊天内容或指令"></div>
-<div class="row">
-<button onclick="act('say')">发送聊天</button>
-<button onclick="act('cmd')">发送指令</button>
-<button class="warn" onclick="reconnect()">断线重连</button>
-</div>
-<div class="row">
-<button onclick="walk('north')">北 −Z</button>
-<button onclick="walk('west')">西 −X</button>
-<button onclick="walk('east')">东 +X</button>
-<button onclick="walk('south')">南 +Z</button>
-</div>
-<div class="row">
-<input id="dist" value="1" inputmode="decimal" style="max-width:80px" title="步行距离(格)">
-<button onclick="doJump()">跳跃</button>
-<button onclick="doUse()">使用(右键)</button>
-<button onclick="doAttack()">攻击(左键)</button>
-</div>
-<p id="msg"></p>
-<details><summary>访问令牌</summary>
-<div class="row"><input type="password" id="token" placeholder="CONFIG_MC_HTTP_TOKEN"><button onclick="saveToken()">保存</button></div>
-</details>
-</div>
-<div class="card">
-<div id="log"></div>
-<div class="row"><input id="cli" placeholder="输入命令，help 查看用法" autocomplete="off" spellcheck="false"><button onclick="submitCli()">执行</button></div>
-</div>
-<div class="card">
-<p class="cardtitle">背包<span id="invstate"></span></p>
-<div class="invlabel">盔甲 / 副手</div>
-<div class="invgrid" id="armor"></div>
-<div class="invlabel">背包（槽 9-35）</div>
-<div class="invgrid" id="maininv"></div>
-<div class="invlabel">快捷栏（点击切换主手）</div>
-<div class="invgrid" id="hotbar"></div>
-</div>
-<div class="card">
-<p class="cardtitle">所在区块</p>
-<dl>
-<dt>区块 / 缓存</dt><dd id="ckmeta">–</dd>
-<dt>脚下方块</dt><dd id="ckon">–</dd>
-</dl>
-<div class="invlabel">脚下方块柱（连续段）</div>
-<div id="ckcol" style="font:12px/1.6 ui-monospace,Menlo,Consolas,monospace;color:var(--muted);max-height:120px;overflow-y:auto"></div>
-</div>
-<div class="card">
-<p class="cardtitle">三维视图（bot 所在区块 · 拖动旋转俯仰 · 滚轮/双指缩放）</p>
-<canvas id="v3" width="640" height="520" style="display:block;width:100%;margin-top:6px;border:1px solid var(--line);border-radius:8px;background:var(--bg);touch-action:none;cursor:grab"></canvas>
-<div class="row">
-<button onclick="v3rot(1)">转 90°</button>
-<button onclick="v3shift(-8)">Y−8</button>
-<button onclick="v3shift(8)">Y+8</button>
-<button onclick="v3zoom(1.25)">放大</button>
-<button onclick="v3zoom(0.8)">缩小</button>
-<button onclick="v3load()">刷新</button>
-</div>
-<p id="v3info" class="invlabel">未加载</p>
-</div>
-<div class="card">
-<p class="cardtitle">设备日志（esp_log 实时镜像，2 秒增量拉取）</p>
-<div id="dlog"></div>
-<div class="row">
-<button onclick="toggleDlog()" id="dlogbtn">暂停</button>
-<button onclick="$('dlog').textContent=''">清屏</button>
-</div>
-</div>
-</main>
 <script src="/blockmap.js"></script>
+<script src="/materials.js?v=1" defer></script>
 <script>
 const $=id=>document.getElementById(id);
 let selectedAccount=Number(localStorage.getItem('mcbot_account')||0);
 if(selectedAccount!==0&&selectedAccount!==1)selectedAccount=0;
 let accountCache=[];
+let proxySlot=null;
+let editingAccount=null;
+let accountsSignature='';
+let serversSignature='';
+let workingAccount=false;
+let passwordServer='';
+let activePage='';
+let terminalTab='chat';
 $('token').value=localStorage.getItem('mcbot_token')||'';
-function saveToken(){localStorage.setItem('mcbot_token',$('token').value);note('令牌已保存');poll();}
+function saveToken(){
+  localStorage.setItem('mcbot_token',$('token').value);
+  poll();loadServer();loadAccounts();
+  if(activePage==='control')v3load();
+}
 function headers(){const t=$('token').value;return t?{'Authorization':'Bearer '+t}:{};}
 function apiUrl(path){return path+(path.includes('?')?'&':'?')+'account='+selectedAccount;}
 function accountNote(t,bad){const m=$('accountMsg');m.textContent=t;m.style.color=bad?'var(--danger)':'var(--muted)';}
-async function loadAccounts(fillForm=false){
+function accountButton(label,action,style=''){
+  const button=document.createElement('button');
+  button.type='button';button.className=style;button.textContent=label;
+  button.addEventListener('click',action);
+  return button;
+}
+function accountState(account){
+  if(!account.configured)return '未配置';
+  if(account.state==='play')return '在线';
+  if(!account.enabled)return '已停用';
+  return account.desired_online||account.connected?'连接中':'离线';
+}
+function renderAccounts(){
+  const signature=JSON.stringify([accountCache,proxySlot,workingAccount]);
+  if(signature===accountsSignature)return;
+  accountsSignature=signature;
+  const sel=$('accountSelect');
+  sel.replaceChildren(...accountCache.map(a=>new Option((a.id+1)+' · '+(a.username||'未配置'),String(a.id))));
+  sel.value=String(selectedAccount);
+  const proxy=accountCache.find(a=>a.id===proxySlot);
+  $('proxyCurrent').textContent=proxy?'默认代理 · 账号 '+(proxy.id+1):'代理未启动';
+  $('proxyHint').hidden=proxySlot===null;
+  const entries=accountCache.map(a=>{
+    const li=document.createElement('li');
+    li.className='manage-entry'+(a.id===proxySlot?' is-default':'');
+    const title=document.createElement('div');title.className='entry-title';
+    const slot=document.createElement('span');slot.className='pill';slot.textContent='账号 '+(a.id+1);
+    const user=document.createElement('strong');user.textContent=a.username||'空槽位';
+    title.append(slot,user);
+    if(a.id===proxySlot){
+      const badge=document.createElement('span');badge.className='pill active';badge.textContent='默认代理';title.append(badge);
+    }
+    const state=document.createElement('small');state.textContent=accountState(a);title.append(state);
+    const actions=document.createElement('div');actions.className='row entry-actions';
+    actions.append(accountButton(a.configured?'编辑':'添加账号',()=>editAccount(a)));
+    if(a.configured){
+      if(a.connected||a.desired_online)actions.append(accountButton('退出',()=>accountConnection(a,false)));
+      else if(a.enabled)actions.append(accountButton('登录',()=>accountConnection(a,true)));
+      if(proxySlot!==null&&a.id!==proxySlot)
+        actions.append(accountButton('设为默认代理',()=>setProxyAccount(a)));
+      actions.append(accountButton('删除',()=>deleteAccount(a),'warn'));
+    }
+    if(workingAccount)for(const button of actions.children)button.disabled=true;
+    li.append(title,actions);return li;
+  });
+  $('accountList').replaceChildren(...entries);
+  const editing=accountCache.find(a=>a.id===editingAccount);
+  if(editing)$('accountPass').placeholder=editing.password_set?'本服务器密码已保存':'可留空';
+}
+async function loadAccounts(){
   try{
     const r=await fetch('/accounts',{headers:headers()});
     const s=await r.json();
-    if(!s.ok)return;
-    accountCache=s.accounts||[];
-    const sel=$('accountSelect');
-    sel.innerHTML=accountCache.map(a=>'<option value="'+a.id+'">账号 '+(a.id+1)+' · '+(a.username||'未配置')+' · '+(a.connected?'在线':(a.desired_online?'连接中':'离线'))+'</option>').join('');
-    sel.value=String(selectedAccount);
-    if(fillForm){
-      const a=accountCache[selectedAccount]||{};
-      $('accountUser').value=a.username||'';
-      $('accountPass').value='';
-      $('accountEnabled').checked=!!a.enabled;
-      $('accountAuto').checked=!!a.auto_connect;
-      $('accountPass').placeholder=a.password_set?'密码已保存；留空不修改':'AuthMe 密码（可留空）';
-    }
+    if(!r.ok||!s.ok)throw new Error(s.error||'HTTP '+r.status);
+    accountCache=s.accounts;
+    proxySlot=Number.isInteger(s.proxy_slot)?s.proxy_slot:null;
+    renderAccounts();
   }catch(e){accountNote('账号列表读取失败：'+e.message,1);}
+}
+function editAccount(account){
+  editingAccount=account.id;
+  $('accountEditTitle').textContent=(account.configured?'编辑账号 ':'添加账号 ')+(account.id+1);
+  $('accountUser').value=account.username||'';
+  $('accountPass').value='';
+  $('accountPass').placeholder=account.password_set?'本服务器密码已保存':'可留空';
+  $('accountEnabled').checked=!account.configured||account.enabled;
+  $('accountAuto').checked=!!account.auto_connect;
+  $('accountForm').hidden=false;
+  $('accountUser').focus();
+  accountNote('');
+}
+function closeAccountEditor(){
+  editingAccount=null;
+  $('accountForm').hidden=true;
+  $('accountPass').value='';
 }
 function switchAccount(){
   selectedAccount=Number($('accountSelect').value)||0;
   localStorage.setItem('mcbot_account',selectedAccount);
-  v3.y0=null;v3.slab=null;
-  loadAccounts(true);poll();pollInv();pollChunk();v3load();
+  v3reset();
+  renderInventory(null);
+  $('ckmeta').textContent='–';$('ckon').textContent='–';$('ckcol').textContent='';
+  $('chatlog').textContent='发送记录会显示在这里。';
+  loadAccounts();poll();
+  if(activePage==='control'){pollInv();v3load();}
+  if(activePage==='world')pollChunk();
 }
-async function accountSave(){
-  const body={slot:selectedAccount,username:$('accountUser').value.trim(),
-    enabled:$('accountEnabled').checked,auto_connect:$('accountAuto').checked};
-  if($('accountPass').value!=='')body.password=$('accountPass').value;
+async function accountRequest(path,body){
+  const r=await fetch(path,{method:'POST',headers:body?{...headers(),'Content-Type':'application/json'}:headers(),
+    body:body?JSON.stringify(body):undefined});
+  const data=await r.json();
+  if(!r.ok||!data.ok)throw new Error(data.error||'HTTP '+r.status);
+  return data;
+}
+async function accountAction(path,body,message,onSuccess){
+  if(workingAccount)return;
+  workingAccount=true;renderAccounts();
   try{
-    const r=await fetch('/account',{method:'POST',
-      headers:{...headers(),'Content-Type':'application/json'},
-      body:JSON.stringify(body)});
-    const s=await r.json();
-    accountNote(s.ok?'账号已保存':s.error,!s.ok);
-    if(s.ok)loadAccounts(true);
-  }catch(e){accountNote('保存失败：'+e.message,1);}
+    const result=await accountRequest(path,body);
+    onSuccess?.(result);
+    accountNote(message);
+    await loadAccounts();
+    poll();
+  }catch(e){accountNote(e.message,1);}
+  finally{workingAccount=false;renderAccounts();}
 }
-async function accountConnect(){const s=await post('account/connect');accountNote(s.ok?'已请求登录':s.error,!s.ok);setTimeout(()=>loadAccounts(false),500);}
-async function accountDisconnect(){const s=await post('account/disconnect');accountNote(s.ok?'已退出并停止自动重连':s.error,!s.ok);setTimeout(()=>loadAccounts(false),500);}
+function accountSave(event){
+  event.preventDefault();
+  if(editingAccount===null)return;
+  const body={slot:editingAccount,username:$('accountUser').value.trim(),
+    enabled:$('accountEnabled').checked,auto_connect:$('accountAuto').checked};
+  const duplicate=accountCache.find(a=>a.id!==body.slot&&a.username===body.username&&a.enabled&&body.enabled);
+  if(duplicate){accountNote('该用户名已在账号 '+(duplicate.id+1)+' 使用。请直接操作列表中的账号。',1);return;}
+  if($('accountPass').value!==''){
+    if(!passwordServer){accountNote('请先读取目标服务器，再保存密码。',1);return;}
+    body.password=$('accountPass').value;
+    body.expected_server=passwordServer;
+  }
+  accountAction('/account',body,'账号 '+(body.slot+1)+' 已保存',closeAccountEditor);
+}
+function accountConnection(account,connect){
+  const path='/account/'+(connect?'connect':'disconnect')+'?account='+account.id;
+  accountAction(path,null,account.username+(connect?' 正在登录':' 已退出'));
+}
+function setProxyAccount(account){
+  accountAction('/proxy/default',{slot:account.id},'默认代理已设为 '+account.username+'。在线账号会重新连接。');
+}
+function deleteAccount(account){
+  if(!confirm('删除账号 '+(account.id+1)+' · '+account.username+'？已保存的 AuthMe 密码也会删除。'))return;
+  accountAction('/account/delete',{slot:account.id,expected_username:account.username},
+    '已删除 '+account.username,()=>{if(editingAccount===account.id)closeAccountEditor();});
+}
+function serverNote(text,bad){const m=$('serverMsg');m.textContent=text;m.style.color=bad?'var(--danger)':'var(--muted)';}
+function showServer(s,fillForm){
+  if(fillForm){
+    $('serverHost').value=s.host;
+    $('serverPort').value=s.port;
+  }
+  $('serverCurrent').textContent=s.address;
+  passwordServer=s.address;
+  renderServerHistory(s.history??[],s.address);
+}
+function renderServerHistory(history,current){
+  const signature=JSON.stringify([history,current]);
+  if(signature===serversSignature)return;
+  serversSignature=signature;
+  const list=$('serverHistory');
+  if(!history.length){
+    const li=document.createElement('li');li.className='muted';li.textContent='成功进服后会显示在这里。';
+    list.replaceChildren(li);return;
+  }
+  list.replaceChildren(...history.map(entry=>{
+    const li=document.createElement('li');li.className='manage-entry';
+    const address=document.createElement('span');address.className='mono';address.textContent=entry.address;
+    li.append(address);
+    if(entry.address===current){
+      const state=document.createElement('small');state.textContent='当前';li.append(state);
+    }else li.append(accountButton('切换',()=>updateServer(entry.host,entry.port)));
+    return li;
+  }));
+}
+async function loadServer(fillForm=true){
+  try{
+    const r=await fetch('/server',{headers:headers()});
+    if(r.status===401)throw new Error('请先填写访问令牌');
+    const s=await r.json();
+    if(!r.ok||!s.ok)throw new Error(s.error||'HTTP '+r.status);
+    if(passwordServer&&passwordServer!==s.address)$('accountPass').value='';
+    showServer(s,fillForm);
+    if(fillForm)serverNote('两个账号共用此地址。换服时在线账号会重连，当前接管会断开。');
+  }catch(e){if(fillForm)serverNote('读取服务器设置失败：'+e.message,true);}
+}
+function saveServer(event){
+  event.preventDefault();
+  const host=$('serverHost').value.trim();
+  const port=$('serverPort').valueAsNumber;
+  if(!host||!Number.isInteger(port)||port<1||port>65535){
+    serverNote('请输入地址和 1–65535 的端口。',true);
+    return;
+  }
+  updateServer(host,port);
+}
+async function updateServer(host,port){
+  const button=$('serverSaveBtn');
+  if(button.disabled)return;
+  button.disabled=true;
+  try{
+    const r=await fetch('/server',{method:'POST',headers:{...headers(),'Content-Type':'application/json'},
+      body:JSON.stringify({host,port})});
+    const s=await r.json();
+    if(!r.ok||!s.ok)throw new Error(s.error||'HTTP '+r.status);
+    if(passwordServer!==s.address)$('accountPass').value='';
+    showServer(s,true);
+    serverNote(s.changed?'已切换到 '+s.address+'。如需 AuthMe 登录，请为新服务器填写密码。':'当前已设置为 '+s.address+'。');
+    loadAccounts();poll();
+  }catch(e){serverNote('保存失败：'+e.message,true);}
+  finally{button.disabled=false;}
+}
 function note(t,bad){const m=$('msg');m.textContent=t;m.style.color=bad?'var(--danger)':'var(--muted)';}
 function fmtUp(s){const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return (d?d+' 天 ':'')+h+' 时 '+m+' 分';}
 function fmtKiB(k){return k>=1048576?(k/1048576).toFixed(2)+' GiB':k>=1024?(k/1024).toFixed(1)+' MiB':k+' KiB';}
 const STATE={play:'在线（Play）',configuration:'握手中（Configuration）',login:'登录中（Login）',offline:'离线，等待重连'};
-const ACT={idle:'空闲',jump:'跳跃中',walk:'行走中'};
+const ACT={idle:'空闲',jump:'跳跃中',walk:'行走中',proxy:'客户端接管'};
+function showConnection(state,text){
+  $('connectionBadge').dataset.state=state;
+  if($('st').textContent!==text)$('st').textContent=text;
+}
 async function poll(){
+  const account=selectedAccount;
   try{
     const r=await fetch(apiUrl('/status'),{headers:headers()});
-    if(r.status===401){$('st').textContent='需要访问令牌';$('st').style.color='var(--danger)';note('请在下方「访问令牌」中填写 CONFIG_MC_HTTP_TOKEN',1);return;}
+    if(r.status===401){showConnection('pending','需要访问令牌');note('请在「账号与服务器」填写令牌',1);$('tokenSettings').open=true;return;}
     const s=await r.json();
-    $('st').textContent=STATE[s.state]||s.state;
-    $('st').style.color=s.state==='play'?'var(--accent)':(s.connected?'inherit':'var(--danger)');
-    $('who').textContent=s.username;
+    if(account!==selectedAccount)return;
+    const accountInfo=accountCache.find(a=>a.id===account);
+    const waiting=s.state==='offline'&&accountInfo?.desired_online===false;
+    showConnection(s.state==='play'?'online':(s.connected?'pending':'offline'),
+      waiting?'离线':(STATE[s.state]||s.state));
+    $('who').textContent=s.username||'未配置';
     $('rank').textContent=s.rank||'–';
     $('server').textContent=s.server;
-    $('pos').textContent=s.has_pos?s.pos.map(v=>v.toFixed(1)).join(', '):'未同步';
+    $('target').textContent=s.server;
+    $('pos').textContent=s.has_pos?s.pos.map(v=>v.toFixed(1)).join(' / '):'未同步';
     $('act').textContent=ACT[s.action]||s.action;
     $('ent').textContent=s.entities;
     $('up').textContent=fmtUp(s.uptime_s);
     $('rx').textContent=fmtKiB(s.rx_kib);
     $('ka').textContent=s.keepalives+' / '+s.pings;
     $('heap').textContent=(s.heap_free/1024).toFixed(0)+' KiB / '+(s.heap_min/1024).toFixed(0)+' KiB';
-  }catch(e){$('st').textContent='设备无响应';$('st').style.color='var(--danger)';}
+  }catch(e){showConnection('offline','设备无响应');}
 }
 async function post(ep,body){
   try{
@@ -349,59 +679,114 @@ logLine('ESP32-MC-Bot 命令行，输入 help 查看可用命令');
 
 // ── 背包面板：/inventory 3 秒轮询,快捷栏可点击切换主手 ──
 const ARMOR_SLOTS=[[5,'头'],[6,'胸'],[7,'腿'],[8,'靴'],[45,'副手']];
+let inventorySnapshot=null;
+let materialData=null,atlasImage=null;
+function drawTile(ctx,index,size,x,y,w,h){
+  const {columns,tile}=materialData;
+  ctx.drawImage(atlasImage,(index%columns)*tile,Math.floor(index/columns)*tile,size,size,x,y,w,h);
+}
+async function loadMaterials(){
+  if(typeof DASHBOARD_MATERIALS==='undefined'||!DASHBOARD_MATERIALS)return;
+  const atlas=new Image();
+  atlas.src=DASHBOARD_MATERIALS.atlas;
+  try{await atlas.decode();}catch(_){return;}
+  atlasImage=atlas;materialData=DASHBOARD_MATERIALS;
+  v3materials.clear();
+  renderInventory(inventorySnapshot);
+  if(v3.meta){v3mesh();v3draw();}
+}
 function shortName(n){return n.replace(/_/g,' ');}
-function cellHtml(item,label){
-  if(!item)return '<span style="opacity:.4">'+(label||'')+'</span>';
-  return shortName(item.n)+'<span class="cnt">'+(item.c>1?item.c:'')+'</span>';
+function paintItem(item){
+  const index=materialData?.items[item.n],block=materialData?.blocks[item.n];
+  if(index===undefined&&!(block?.[0]>=0)){
+    const label=document.createElement('span');
+    label.className='fallback';label.textContent=shortName(item.n);
+    return label;
+  }
+  const icon=document.createElement('canvas');
+  icon.className='cell-icon';icon.width=icon.height=24;icon.setAttribute('aria-hidden','true');
+  const ctx=icon.getContext('2d');
+  ctx.imageSmoothingEnabled=false;
+  if(index!==undefined)drawTile(ctx,index,materialData.tile,0,0,24,24);
+  else{
+    // Project the block's top and side sprites into three faces of the slot icon.
+    const faces=[[block[1],10,5,0,11,2,6,.77],[block[1],10,-5,0,11,12,11,.58],
+      [block[0],10,5,-10,5,12,1,1]];
+    for(const [tile,a,b,c,d,x,y,light] of faces){
+      ctx.setTransform(a,b,c,d,x,y);
+      ctx.filter=light===1?'none':'brightness('+light+')';
+      drawTile(ctx,tile,materialData.blockSize,0,0,1,1);
+    }
+  }
+  return icon;
 }
 function buildCells(){
-  $('armor').innerHTML=ARMOR_SLOTS.map(([s,l])=>'<div class="cell" id="inv'+s+'" title=""></div>').join('');
+  $('armor').innerHTML=ARMOR_SLOTS.map(([s])=>'<div class="cell" id="inv'+s+'"></div>').join('');
   $('maininv').innerHTML=Array.from({length:27},(_,i)=>'<div class="cell" id="inv'+(9+i)+'"></div>').join('');
-  $('hotbar').innerHTML=Array.from({length:9},(_,i)=>'<div class="cell" id="inv'+(36+i)+'" onclick="holdSlot('+i+')"></div>').join('');
+  $('hotbar').innerHTML=Array.from({length:9},(_,i)=>'<button type="button" class="cell" id="inv'+(36+i)+'" onclick="holdSlot('+i+')"></button>').join('');
 }
 buildCells();
+function renderInventory(snapshot){
+  inventorySnapshot=snapshot;
+  $('invstate').textContent=snapshot?.synced?'':'等待同步';
+  const by=new Map((snapshot?.slots??[]).map(item=>[item.s,item]));
+  const held=snapshot?.synced?36+snapshot.held:-1;
+  $('held').textContent=held<0?'主手未同步':'槽位 '+(held-35)+' · '+(by.get(held)?.n??'空');
+  for(let i=5;i<46;i++){
+    const el=$('inv'+i);
+    if(!el)continue;
+    const item=by.get(i),label=ARMOR_SLOTS.find(slot=>slot[0]===i)?.[1]??'';
+    const description=item?shortName(item.n)+' ×'+item.c:label||'空';
+    el.classList.toggle('held',i===held);
+    if(i>=36&&i<=44){
+      el.setAttribute('aria-label','槽位 '+(i-35)+' · '+description);
+      el.setAttribute('aria-pressed',String(i===held));
+    }
+    const key=JSON.stringify([item?.n,item?.c,!!atlasImage]);
+    if(el.dataset.item===key)continue;
+    el.dataset.item=key;
+    el.title=description;
+    el.replaceChildren(item?paintItem(item):document.createTextNode(label));
+    if(item?.c>1){
+      const count=document.createElement('span');count.className='cnt';count.textContent=item.c;el.append(count);
+    }
+  }
+}
+renderInventory(null);
 async function holdSlot(i){
   const s=await post('hold',String(i));
   note(s.ok?('主手已切到快捷栏 '+(i+1)+' 号位'):s.error,!s.ok);
   pollInv();
 }
 async function pollInv(){
+  const account=selectedAccount;
   try{
     const r=await fetch(apiUrl('/inventory'),{headers:headers()});
     const s=await r.json();
-    if(!s.ok)return;
-    $('invstate').textContent=s.synced?'':'（尚未从服务器同步）';
-    const by={};(s.slots||[]).forEach(x=>{by[x.s]=x;});
-    for(let i=5;i<46;i++){
-      const el=$('inv'+i);
-      if(!el)continue;
-      const item=by[i];
-      const label=(ARMOR_SLOTS.find(a=>a[0]===i)||[])[1];
-      el.innerHTML=cellHtml(item,label);
-      el.className='cell'+(item?' filled':'')+(i===36+s.held?' held':'');
-      el.title=item?(item.n+' ×'+item.c):'';
-    }
+    if(s.ok&&account===selectedAccount)renderInventory(s);
   }catch(e){}
 }
-pollInv();setInterval(pollInv,3000);
+setInterval(()=>{if(activePage==='control'&&!document.hidden)pollInv();},3000);
 
 // ── 所在区块面板：/chunk 5 秒轮询 ──
 async function pollChunk(){
+  const account=selectedAccount;
   try{
     const r=await fetch(apiUrl('/chunk'),{headers:headers()});
     const s=await r.json();
-    if(!s.ok)return;
+    if(!s.ok||account!==selectedAccount)return;
     if(!s.cached){$('ckmeta').textContent='未缓存';$('ckon').textContent='–';$('ckcol').textContent=s.hint||'';return;}
     $('ckmeta').textContent='('+s.chunk[0]+', '+s.chunk[1]+') · '+s.sections+' 段 · '+(s.data_bytes/1024).toFixed(1)+' KiB'+(s.current?'':' · 已走出该区块');
     $('ckon').textContent=s.standing_on?(s.standing_on+'（脚:'+s.feet+' 头:'+s.head+'）'):'–';
     $('ckcol').textContent=(s.column||[]).map(r=>'Y '+String(r.from).padStart(4)+'…'+String(r.to).padStart(4)+'  '+r.b).reverse().join('\n');
   }catch(e){}
 }
-pollChunk();setInterval(pollChunk,5000);
+setInterval(()=>{if(activePage==='world'&&!document.hidden)pollChunk();},5000);
 
 // ── 三维视图：自由视角体素渲染（数据源 /blocks 二进制流,渲染全在浏览器）──
 // 正交投影:世界绕竖轴转 yaw(水平拖动),俯仰角 elev(竖直拖动);canvas 2D 手绘顶面+两个朝向相机的侧面
-let v3={yaw:Math.PI/4,elev:Math.PI/6,zoom:1,y0:null,count:24,slab:null,meta:null,bot:null};
+const v3={yaw:0.66,elev:Math.PI/6,zoom:1,y0:null,count:24,meta:null,bot:null,botName:'',
+          chunks:new Map(),mesh:[],lowY:0,highY:24,request:null};
 function blockNameOf(state){
   if(typeof BLOCK_MAP==='undefined')return state===0?'air':'b'+state;
   let lo=0,hi=BLOCK_MAP.length-1;
@@ -433,101 +818,277 @@ function colorOf(name){
   }
   return v3colorCache[name]=c;
 }
-function v3at(x,y,z){
-  if(x<0||x>15||z<0||z>15||y<0||y>=v3.meta.count)return -1;
-  return v3.slab[y*256+z*16+x];
+const v3materials=new Map();
+function v3material(state){
+  if(v3materials.has(state))return v3materials.get(state);
+  const name=blockNameOf(state);
+  const [top=-1,side=-1,mapColor]=materialData?.blocks[name]??[];
+  const shades=index=>{
+    const color=materialData?.colors[index]??mapColor;
+    if(color==null)return Array(4).fill(colorOf(name));
+    const rgb=[color>>16&255,color>>8&255,color&255];
+    return [.92,.97,1.01,1.05].map(l=>`rgb(${rgb.map(c=>Math.min(255,Math.round(c*l))).join(',')})`);
+  };
+  const material={top,side,topColors:shades(top),sideColors:shades(side)};
+  v3materials.set(state,material);
+  return material;
 }
-function v3visible(){ // 剔除空气与六面被非空气包裹的方块
+const V3_TOP=1,V3_WEST=2,V3_EAST=4,V3_NORTH=8,V3_SOUTH=16;
+const v3air=new Int8Array(65536);
+const v3key=(x,z)=>x+','+z;
+function v3isAir(state){
+  if(!v3air[state])v3air[state]=isAirName(blockNameOf(state))?1:-1;
+  return v3air[state]===1;
+}
+function v3shade(x,y,z){
+  const key=Math.imul(x,0x45d9f3b)^Math.imul(y,0x27d4eb2d)^Math.imul(z,0x119de1f3);
+  return (Math.imul(key^(key>>>16),0x45d9f3b)>>>29)&3;
+}
+function v3mesh(){
   const out=[];
-  for(let y=0;y<v3.meta.count;y++)for(let z=0;z<16;z++)for(let x=0;x<16;x++){
-    const s=v3.slab[y*256+z*16+x];
-    const n=blockNameOf(s);
-    if(isAirName(n))continue;
-    const nb=[v3at(x+1,y,z),v3at(x-1,y,z),v3at(x,y+1,z),v3at(x,y-1,z),v3at(x,y,z+1),v3at(x,y,z-1)];
-    if(nb.every(v=>v>0&&!isAirName(blockNameOf(v))))continue;
-    out.push([x,y,z,n]);
+  let lowY=Infinity,highY=0;
+  for(const {x:cx,z:cz,states} of v3.chunks.values()){
+    const west=v3.chunks.get(v3key(cx-1,cz))?.states,east=v3.chunks.get(v3key(cx+1,cz))?.states;
+    const north=v3.chunks.get(v3key(cx,cz-1))?.states,south=v3.chunks.get(v3key(cx,cz+1))?.states;
+    const baseX=(cx-v3.meta.cx)*16-8,baseZ=(cz-v3.meta.cz)*16-8;
+    for(let y=0;y<v3.meta.count;y++)for(let z=0;z<16;z++)for(let x=0;x<16;x++){
+      const i=y*256+z*16+x,s=states[i];
+      if(v3isAir(s))continue;
+      let mask=0;
+      if(v3isAir(states[i+256]??0))mask|=V3_TOP;
+      if(v3isAir((x?states[i-1]:west?.[i+15])??0))mask|=V3_WEST;
+      if(v3isAir((x<15?states[i+1]:east?.[i-15])??0))mask|=V3_EAST;
+      if(v3isAir((z?states[i-16]:north?.[i+240])??0))mask|=V3_NORTH;
+      if(v3isAir((z<15?states[i+16]:south?.[i-240])??0))mask|=V3_SOUTH;
+      if(!mask)continue;
+      const wx=baseX+x,wz=baseZ+z;
+      out.push({x:wx,y,z:wz,mask,material:v3material(s),shade:v3shade(cx*16+x,v3.meta.y0+y,cz*16+z),k:0});
+      lowY=Math.min(lowY,y);highY=Math.max(highY,y+1);
+    }
   }
-  return out;
+  v3.mesh=out;
+  v3.lowY=out.length?lowY:0;
+  v3.highY=out.length?highY:v3.meta.count;
 }
 function v3render(){
-  if(!v3.slab||!v3.meta)return;
-  const list=v3visible();
-  $('v3info').textContent='区块 ('+v3.meta.cx+', '+v3.meta.cz+') · Y '+v3.meta.y0+'…'
-    +(v3.meta.y0+v3.meta.count-1)+' · 可见 '+list.length+' / 共 '+(v3.meta.count*256)+' 格';
   const cv=$('v3');
-  const ctx=cv.getContext&&cv.getContext('2d');
+  const w=cv.clientWidth,h=cv.clientHeight;
+  if(!w||!h)return;
+  const dpi=Math.min(window.devicePixelRatio||1,1.5);
+  const pixelsWide=Math.round(w*dpi),pixelsHigh=Math.round(h*dpi);
+  if(cv.width!==pixelsWide||cv.height!==pixelsHigh){cv.width=pixelsWide;cv.height=pixelsHigh;}
+  const ctx=cv.getContext('2d');
   if(!ctx)return;
-  ctx.clearRect(0,0,cv.width,cv.height);
+  ctx.setTransform(dpi,0,0,dpi,0,0);
+  ctx.imageSmoothingEnabled=false;
+  ctx.clearRect(0,0,w,h);
+  if(!v3.meta)return;
   // 投影:u/d 为绕竖轴转 yaw 后的水平坐标(u 沿屏幕横向,d 为朝向相机的进深),
   // sx=u·S,sy=d·D−y·V,其中 D=S·sin(elev)、V=S·cos(elev) → 正交等角,方块比例随俯仰角自洽
   const sa=Math.sin(v3.yaw),ca=Math.cos(v3.yaw);
-  const S=14*v3.zoom,D=S*Math.sin(v3.elev),V=S*Math.cos(v3.elev);
-  const cx=cv.width/2,cy=cv.height/2+v3.meta.count*V/2;
+  const se=Math.sin(v3.elev),ce=Math.cos(v3.elev);
+  const {lowY,highY}=v3;
+  const radius=v3.meta.radius,span=16*(2*radius+1),half=span/2;
+  const width=span*(Math.abs(sa)+Math.abs(ca));
+  const height=width*se+(highY-lowY)*ce;
+  const S=Math.min(14,(w-20)/(width+14),(h-16)/(height+18))*v3.zoom,D=S*se,V=S*ce;
+  const cx=w/2,cy=h/2+(lowY+highY)*V/2;
   const ux=ca*S,uz=-sa*S,dx=sa*D,dz=ca*D; // +x / +z 一格对应的屏幕位移
-  const face=(pts,col,dark)=>{
+  const textured=atlasImage&&S>=8;
+  const face=(pts,col,tile,dark=0)=>{
     ctx.beginPath();ctx.moveTo(pts[0][0],pts[0][1]);
     for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i][0],pts[i][1]);
     ctx.closePath();ctx.fillStyle=col;ctx.fill();
+    if(textured&&tile>=0){
+      const [[x,y],a,,b]=pts;
+      ctx.save();
+      ctx.transform(a[0]-x,a[1]-y,b[0]-x,b[1]-y,x,y);
+      drawTile(ctx,tile,materialData.blockSize,0,0,1,1);
+      ctx.restore();
+    }
     if(dark){ctx.fillStyle='rgba(0,0,0,'+dark+')';ctx.fill();}
   };
   // 每帧只有一个 x 侧面和一个 z 侧面朝向相机;亮度随法线的屏幕朝向连续变化(左亮右暗,转动无跳变)
   const xp=sa>0,zp=ca>0;
   const darkX=0.37+0.13*(xp?ca:-ca),darkZ=0.37+0.13*(zp?-sa:sa);
   const kY=Math.tan(v3.elev); // 画家排序键:进深 + y·tan(elev),由远及近
-  const items=list.map(b=>{
-    const X=b[0]-8,Z=b[2]-8;
-    return{sx:cx+(X*ca-Z*sa)*S,sy:cy+(X*sa+Z*ca)*D-b[1]*V,k:X*sa+Z*ca+b[1]*kY,n:b[3]};
-  });
-  items.sort((a,b)=>a.k-b.k);
-  for(const it of items){
-    const x0=it.sx,y0=it.sy;  // 底面四角:0=(0,0) 1=+x 2=+z 3=+x+z;顶面同角上移 V
+  const project=(x,y,z)=>[cx+x*ux+z*uz,cy+x*dx+z*dz-y*V];
+  // 空缺区块只画轮廓。加载完的区块共用边界，各自保留实际方块高度。
+  ctx.strokeStyle='rgba(155,187,169,.30)';ctx.lineWidth=1;
+  for(let z=-radius;z<=radius;z++)for(let x=-radius;x<=radius;x++){
+    if(v3.chunks.has(v3key(v3.meta.cx+x,v3.meta.cz+z)))continue;
+    const X=x*16-8,Z=z*16-8;
+    ctx.beginPath();ctx.moveTo(...project(X,lowY,Z));ctx.lineTo(...project(X+16,lowY,Z));
+    ctx.lineTo(...project(X+16,lowY,Z+16));ctx.lineTo(...project(X,lowY,Z+16));ctx.closePath();ctx.stroke();
+  }
+  const xFace=xp?V3_EAST:V3_WEST,zFace=zp?V3_SOUTH:V3_NORTH;
+  for(const it of v3.mesh)it.k=it.x*sa+it.z*ca+it.y*kY;
+  v3.mesh.sort((a,b)=>a.k-b.k);
+  for(const it of v3.mesh){
+    if(!(it.mask&(V3_TOP|xFace|zFace)))continue;
+    const x0=cx+it.x*ux+it.z*uz,y0=cy+it.x*dx+it.z*dz-it.y*V;
+    if(x0<-2*S||x0>w+2*S||y0<-2*S||y0>h+2*S)continue;
     const x1=x0+ux,y1=y0+dx,x2=x0+uz,y2=y0+dz,x3=x0+ux+uz,y3=y0+dx+dz;
-    const col=colorOf(it.n);
-    if(xp)face([[x1,y1-V],[x3,y3-V],[x3,y3],[x1,y1]],col,darkX);
-    else  face([[x0,y0-V],[x2,y2-V],[x2,y2],[x0,y0]],col,darkX);
-    if(zp)face([[x2,y2-V],[x3,y3-V],[x3,y3],[x2,y2]],col,darkZ);
-    else  face([[x0,y0-V],[x1,y1-V],[x1,y1],[x0,y0]],col,darkZ);
-    face([[x0,y0-V],[x1,y1-V],[x3,y3-V],[x2,y2-V]],col,0); // 顶面最后画,盖住侧面公共边
+    const {top,side,topColors,sideColors}=it.material;
+    const sideColor=sideColors[it.shade];
+    if(it.mask&xFace){
+      if(xp)face([[x1,y1-V],[x3,y3-V],[x3,y3],[x1,y1]],sideColor,side,darkX);
+      else  face([[x0,y0-V],[x2,y2-V],[x2,y2],[x0,y0]],sideColor,side,darkX);
+    }
+    if(it.mask&zFace){
+      if(zp)face([[x2,y2-V],[x3,y3-V],[x3,y3],[x2,y2]],sideColor,side,darkZ);
+      else  face([[x0,y0-V],[x1,y1-V],[x1,y1],[x0,y0]],sideColor,side,darkZ);
+    }
+    if(it.mask&V3_TOP)face([[x0,y0-V],[x1,y1-V],[x3,y3-V],[x2,y2-V]],topColors[it.shade],top);
   }
   // 罗盘:底层四边中点外侧标注方位(与步行命令的 north/east… 一致)
   ctx.font='bold 13px system-ui';ctx.textAlign='center';ctx.textBaseline='middle';
-  for(const[t,X,Z]of[['北',0,-10.5],['东',10.5,0],['南',0,10.5],['西',-10.5,0]]){
-    ctx.fillStyle=t==='北'?'#e53935':'rgba(128,128,128,.85)';
-    ctx.fillText(t,cx+(X*ca-Z*sa)*S,cy+(X*sa+Z*ca)*D);
+  const compass=half+4;
+  for(const[t,X,Z]of[['北',0,-compass],['东',compass,0],['南',0,compass],['西',-compass,0]]){
+    ctx.fillStyle=t==='北'?'#c5f2ce':'#9eaaa6';
+    ctx.fillText(t,...project(X,lowY,Z));
   }
-  // bot 标记:所在格顶面红框 + 向上竖线
+  // 标记机器人所在格，并用实际账号名作标注。
   if(v3.bot){
-    const bx=((Math.floor(v3.bot[0])%16)+16)%16, bz=((Math.floor(v3.bot[2])%16)+16)%16;
+    const X=Math.floor(v3.bot[0])-v3.meta.cx*16-8,Z=Math.floor(v3.bot[2])-v3.meta.cz*16-8;
     const by=Math.floor(v3.bot[1])-v3.meta.y0;
-    if(by>=-1&&by<=v3.meta.count){
-      const X=bx-8,Z=bz-8,yy=Math.max(0,Math.min(v3.meta.count-1,by));
-      const x0=cx+(X*ca-Z*sa)*S,y0=cy+(X*sa+Z*ca)*D-yy*V-V;
-      ctx.strokeStyle='#e53935';ctx.lineWidth=2;
+    if(by>=-1&&by<=v3.meta.count&&Math.abs(X)<=half&&Math.abs(Z)<=half){
+      const yy=Math.max(0,Math.min(v3.meta.count-1,by));
+      const [x0,y0]=project(X,yy+1,Z);
+      ctx.strokeStyle='#bff4c8';ctx.lineWidth=1.5;
       ctx.beginPath();ctx.moveTo(x0,y0);ctx.lineTo(x0+ux,y0+dx);
       ctx.lineTo(x0+ux+uz,y0+dx+dz);ctx.lineTo(x0+uz,y0+dz);ctx.closePath();ctx.stroke();
       const mx=x0+(ux+uz)/2,my=y0+(dx+dz)/2;
-      ctx.beginPath();ctx.moveTo(mx,my);ctx.lineTo(mx,my-2*V);ctx.stroke();
+      const end=my-Math.max(13,2*V);
+      ctx.beginPath();ctx.moveTo(mx,my);ctx.lineTo(mx,end);ctx.stroke();
+      if(v3.botName){
+        ctx.font='600 10px ui-monospace,monospace';
+        const labelWidth=ctx.measureText(v3.botName).width+12;
+        ctx.fillStyle='#14221e';ctx.fillRect(mx-labelWidth/2,end-17,labelWidth,17);
+        ctx.fillStyle='#dcf7df';ctx.fillText(v3.botName,mx,end-8);
+      }
     }
   }
 }
-async function v3load(){
+function v3reset(){
+  v3.request?.abort();
+  v3.y0=null;v3.meta=null;v3.bot=null;v3.botName='';v3.chunks.clear();v3.mesh=[];
+  $('v3area').textContent='';
+  $('v3info').textContent='等待位置同步…';
+  v3draw();
+}
+function v3summary(note=''){
+  const {cx,cz,y0,count,radius}=v3.meta,total=(2*radius+1)**2;
+  $('v3area').textContent='('+cx+', '+cz+') · 区块 '+v3.chunks.size+'/'+total;
+  $('v3info').textContent='Y '+y0+'…'+(y0+count-1)+(radius?' · 半径 '+radius:'')+note;
+}
+async function v3load(refresh=true){
+  if(v3.request){
+    if(!refresh)return;
+    v3.request.abort();
+  }
+  const controller=new AbortController(),signal=controller.signal;
+  v3.request=controller;
+  const fetchView=path=>fetch(apiUrl(path),{headers:headers(),signal});
+  const getJson=async path=>{
+    const r=await fetchView(path),data=await r.json();
+    if(!r.ok)throw new Error(data.error||('HTTP '+r.status));
+    return data;
+  };
+  const getSlab=async (map,tile)=>{
+    let path='/blocks?y0='+v3.y0+'&count='+v3.count;
+    if(tile)path+='&world='+map.world+'&cx='+tile.x+'&cz='+tile.z;
+    const r=await fetchView(path);
+    if(!r.ok){
+      const data=await r.json();
+      throw new Error(data.error||('HTTP '+r.status));
+    }
+    const x=Number(r.headers.get('X-Chunk-X')),z=Number(r.headers.get('X-Chunk-Z'));
+    const y0=Number(r.headers.get('X-Y0')),count=Number(r.headers.get('X-Count'));
+    const buffer=await r.arrayBuffer();
+    if(!Number.isInteger(count)||count<1||count>v3.count||buffer.byteLength!==count*512
+        ||(tile&&(x!==tile.x||z!==tile.z)))throw new Error('区块数据长度或坐标无效');
+    return {x,z,y0,count,states:new Uint16Array(buffer)};
+  };
   try{
-    const st=await (await fetch(apiUrl('/status'),{headers:headers()})).json();
-    if(!st.has_pos){$('v3info').textContent='等待位置同步…';return;}
+    const st=await getJson('/status');
+    if(signal.aborted)return;
+    if(!st.has_pos){v3reset();return;}
     v3.bot=st.pos;
+    v3.botName=st.username||'';
     if(v3.y0===null)v3.y0=Math.floor(st.pos[1])-8;
-    const r=await fetch(apiUrl('/blocks?y0='+v3.y0+'&count='+v3.count),{headers:headers()});
-    if(!r.ok){const e=await r.json().catch(()=>({}));$('v3info').textContent=e.error||('HTTP '+r.status);return;}
-    v3.meta={cx:+r.headers.get('X-Chunk-X'),cz:+r.headers.get('X-Chunk-Z'),
-             y0:+r.headers.get('X-Y0'),count:+r.headers.get('X-Count')};
-    v3.slab=new Uint16Array(await r.arrayBuffer());
-    v3.y0=v3.meta.y0;
-    v3render();
-  }catch(e){$('v3info').textContent='加载失败：'+e.message;}
+    const map=await getJson('/chunks');
+    if(signal.aborted)return;
+    if(!map.radius){
+      const slab=await getSlab(map,null);
+      if(signal.aborted)return;
+      v3.y0=slab.y0;
+      v3.meta={radius:0,cx:slab.x,cz:slab.z,y0:slab.y0,count:slab.count};
+      v3.chunks=new Map([[v3key(slab.x,slab.z),slab]]);
+      v3mesh();v3summary(' · 当前账号仅缓存所在区块');v3draw();
+      return;
+    }
+
+    const radius=map.radius,diameter=2*radius+1,tiles=[];
+    for(let z=-radius;z<=radius;z++)for(let x=-radius;x<=radius;x++){
+      if(map.cached[(z+radius)*diameter+x+radius]!=='1')continue;
+      const cx=map.cx+x,cz=map.cz+z;
+      tiles.push({x:cx,z:cz,key:v3key(cx,cz),distance:x*x+z*z});
+    }
+    tiles.sort((a,b)=>a.distance-b.distance);
+    const previous=v3.meta,changedWorld=previous?.world!==map.world;
+    if(changedWorld&&previous)v3.y0=Math.floor(st.pos[1])-8;
+    if(changedWorld||previous.y0!==v3.y0)v3.chunks.clear();
+    const kept=new Set(tiles.map(tile=>tile.key));
+    const before=v3.chunks.size;
+    for(const key of v3.chunks.keys())if(!kept.has(key))v3.chunks.delete(key);
+    const pending=refresh?tiles:tiles.filter(tile=>!v3.chunks.has(tile.key));
+    const moved=previous?.cx!==map.cx||previous?.cz!==map.cz;
+    const changed=changedWorld||moved||previous.y0!==v3.y0||before!==v3.chunks.size;
+    v3.meta={cx:map.cx,cz:map.cz,world:map.world,radius,y0:v3.y0,count:v3.count};
+    if(changed||refresh)v3mesh();
+    v3summary(pending.length?' · 加载周围区块…':'');
+    v3draw();
+
+    let loaded=0,failed=0;
+    for(const tile of pending){
+      if(signal.aborted)return;
+      let slab;
+      try{slab=await getSlab(map,tile);}
+      catch(e){
+        if(signal.aborted)return;
+        failed++;
+        // 缓存可能在移动时收缩，下次读清单时再补齐可用区块。
+        await new Promise(resolve=>setTimeout(resolve,50));
+        continue;
+      }
+      if(signal.aborted)return;
+      if(v3.chunks.size===0){
+        v3.y0=slab.y0;v3.meta.y0=slab.y0;v3.meta.count=slab.count;
+      }
+      if(slab.y0===v3.meta.y0&&slab.count===v3.meta.count){
+        v3.chunks.set(tile.key,slab);
+        if(++loaded===1||loaded%12===0){
+          v3mesh();v3summary(' · 加载周围区块…');v3draw();
+        }
+      }else failed++;
+      // 串行读取并穿插状态请求，给设备留出处理游戏流量的时间。
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    if(signal.aborted)return;
+    if(loaded)v3mesh();
+    v3summary(failed?' · '+failed+' 个区块读取失败':'');
+    v3draw();
+  }catch(e){
+    if(!signal.aborted)$('v3info').textContent='加载失败：'+e.message;
+  }finally{
+    if(v3.request===controller)v3.request=null;
+  }
 }
 function v3rot(d){const q=Math.PI/2;v3.yaw=(Math.round(v3.yaw/q)+d)*q;v3draw();} // 吸附到最近的 90°再转,顺带当"摆正"用
+function v3resetCamera(){v3.yaw=0.66;v3.elev=Math.PI/6;v3.zoom=1;v3draw();}
 function v3shift(d){if(v3.y0!==null){v3.y0+=d;v3load();}}
-function v3zoom(f){v3.zoom=Math.min(3,Math.max(0.4,v3.zoom*f));v3draw();}
+function v3zoom(f){v3.zoom=Math.min(9,Math.max(0.4,v3.zoom*f));v3draw();}
 let v3raf=0;
 function v3draw(){ // 拖动期间把重画合并到动画帧,pointermove 不逐个整帧重绘
   if(v3raf)return;
@@ -549,7 +1110,7 @@ v3cv.addEventListener('pointermove',e=>{
     for(const[id,q]of v3pts)if(id!==e.pointerId)other=q;
     const d0=Math.hypot(p[0]-other[0],p[1]-other[1]);
     const d1=Math.hypot(e.clientX-other[0],e.clientY-other[1]);
-    if(d0>4)v3.zoom=Math.min(3,Math.max(0.4,v3.zoom*d1/d0));
+    if(d0>4)v3zoom(d1/d0);
   }else{ // 单指/鼠标:水平拖=转 yaw,竖直拖=俯仰(下拉看顶,上拉看侧)
     v3.yaw+=(e.clientX-p[0])*0.01;
     v3.elev=Math.min(1.35,Math.max(0.15,v3.elev+(e.clientY-p[1])*0.006));
@@ -561,13 +1122,15 @@ const v3end=e=>{v3pts.delete(e.pointerId);if(!v3pts.size)v3cv.style.cursor='grab
 v3cv.addEventListener('pointerup',v3end);
 v3cv.addEventListener('pointercancel',v3end);
 v3cv.addEventListener('wheel',e=>{e.preventDefault();v3zoom(e.deltaY<0?1.12:0.89);},{passive:false});
-v3load();setInterval(v3load,10000);
+if(window.ResizeObserver)new ResizeObserver(v3draw).observe(v3cv);
+setInterval(()=>{if(activePage==='control'&&!document.hidden)v3load(false);},10000);
 
 // ── 设备日志面板：增量拉取 /log（游标经 X-Log-Next 响应头传递）──
-let dlogSince=0,dlogPaused=false;
+let dlogSince=0,dlogPaused=false,dlogReading=false;
 function toggleDlog(){dlogPaused=!dlogPaused;$('dlogbtn').textContent=dlogPaused?'继续':'暂停';}
 async function pollDlog(){
-  if(dlogPaused)return;
+  if(dlogPaused||dlogReading)return;
+  dlogReading=true;
   try{
     const r=await fetch('/log?since='+dlogSince,{headers:headers()});
     if(!r.ok)return;
@@ -579,30 +1142,111 @@ async function pollDlog(){
     el.textContent+=text;
     if(el.textContent.length>65536)el.textContent=el.textContent.slice(-49152);
     if(stick)el.scrollTop=el.scrollHeight;
-  }catch(e){}
+  }catch(e){}finally{dlogReading=false;}
 }
-pollDlog();setInterval(pollDlog,2000);
+setInterval(()=>{if(activePage==='control'&&terminalTab==='log'&&!document.hidden)pollDlog();},2000);
+function chatLine(message,bad){
+  const view=$('chatlog');
+  if(!view.childElementCount)view.textContent='';
+  const line=document.createElement('div');
+  line.textContent=message;
+  if(bad)line.className='err';
+  view.append(line);
+  if(view.childElementCount>100)view.firstElementChild.remove();
+  view.scrollTop=view.scrollHeight;
+}
 async function act(ep){
   const text=$('text').value.trim();
-  if(!text){note('请输入内容',1);return;}
+  if(!text){chatLine('请输入内容',true);return;}
+  const account=selectedAccount;
   try{
     const r=await fetch(apiUrl('/'+ep),{method:'POST',headers:headers(),body:text});
     const s=await r.json();
-    if(s.ok){note((ep==='say'?'聊天已发送：':'指令已发送：')+text);$('text').value='';}
-    else note(s.error||('HTTP '+r.status),1);
-  }catch(e){note('请求失败：'+e.message,1);}
+    if(account!==selectedAccount)return;
+    if(s.ok){
+      chatLine(ep==='say'?'已发送  '+text:'游戏指令已发送');
+      if($('text').value.trim()===text)$('text').value='';
+    }else chatLine(s.error||('HTTP '+r.status),true);
+  }catch(e){if(account===selectedAccount)chatLine('请求失败：'+e.message,true);}
 }
 async function reconnect(){
   if(!confirm('确定掐断当前连接并重连？'))return;
   try{
     const r=await fetch(apiUrl('/reconnect'),{method:'POST',headers:headers()});
     const s=await r.json();
-    note(s.ok?'已断开，约 5 秒后自动重连':(s.error||('HTTP '+r.status)),!s.ok);
-  }catch(e){note('请求失败：'+e.message,1);}
+    serverNote(s.ok?'已断开，约 5 秒后自动重连':(s.error||('HTTP '+r.status)),!s.ok);
+  }catch(e){serverNote('请求失败：'+e.message,true);}
+}
+
+const pages=[...document.querySelectorAll('[data-page]')];
+function showPage(){
+  const requested=location.hash.slice(1);
+  const page=pages.find(link=>link.dataset.page===requested)?.dataset.page??'control';
+  if(activePage===page)return;
+  if(activePage==='control'){
+    v3.request?.abort();
+    v3.request=null;
+  }
+  activePage=page;
+  for(const link of pages){
+    const visible=link.dataset.page===page;
+    if(visible)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');
+    $('page-'+link.dataset.page).hidden=!visible;
+  }
+  window.scrollTo(0,0);
+  if(page==='control'){
+    pollInv();v3load(false);v3draw();
+    if(terminalTab==='log')pollDlog();
+  }
+  if(page==='world')pollChunk();
+  if(page==='config'&&passwordServer)loadServer(false);
+}
+window.addEventListener('hashchange',showPage);
+const terminalTabs=[...document.querySelectorAll('[data-tab]')];
+function setTerminalTab(name){
+  terminalTab=name;
+  for(const tab of terminalTabs){
+    const current=tab.dataset.tab===name;
+    tab.setAttribute('aria-selected',String(current));
+    tab.tabIndex=current?0:-1;
+    $('term-'+tab.dataset.tab).hidden=!current;
+  }
+  if(name==='log')pollDlog();
+}
+for(const tab of terminalTabs){
+  tab.addEventListener('click',()=>{toggleTerminal(true);setTerminalTab(tab.dataset.tab);});
+  tab.addEventListener('keydown',e=>{
+    if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
+    e.preventDefault();
+    const i=terminalTabs.indexOf(tab);
+    const next=e.key==='Home'?0:e.key==='End'?terminalTabs.length-1:
+      (i+(e.key==='ArrowRight'?1:-1)+terminalTabs.length)%terminalTabs.length;
+    terminalTabs[next].click();terminalTabs[next].focus();
+  });
+}
+function toggleTerminal(open){
+  $('terminalBody').hidden=!open;
+  $('terminalToggle').setAttribute('aria-expanded',String(open));
+  $('terminalToggle').textContent=open?'收起':'展开';
+}
+$('terminalToggle').addEventListener('click',()=>toggleTerminal($('terminalBody').hidden));
+function openDeviceLog(){
+  location.hash='control';
+  showPage();
+  toggleTerminal(true);
+  setTerminalTab('log');
+  $('tab-log').focus();
+  $('tab-log').scrollIntoView({block:'center'});
 }
 $('text').addEventListener('keydown',e=>{if(e.key==='Enter')act('say');});
-loadAccounts(true);setInterval(()=>loadAccounts(false),3000);
-poll();setInterval(poll,3000);
+$('accountForm').addEventListener('submit',accountSave);
+$('serverForm').addEventListener('submit',saveServer);
+document.addEventListener('DOMContentLoaded',()=>{
+  loadMaterials();loadServer();loadAccounts();poll();showPage();
+  setInterval(()=>{if(!document.hidden)loadAccounts();},5000);
+  setInterval(()=>{if(activePage==='config'&&!document.hidden)loadServer(false);},5000);
+  setInterval(()=>{if(!document.hidden)poll();},3000);
+});
 </script>
 </body>
 </html>

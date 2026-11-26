@@ -1,6 +1,7 @@
 #include "mc_proxy.hpp"
 #include "mc_proxy_latency.hpp"
 #include "mc_proxy_tcp_timing.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <exception>
@@ -51,11 +52,61 @@ static void check_tcp_timing()
     assert(quiet.chunks == 0 && quiet.max_rx_idle_us == quiet.window_us);
 }
 
+static void check_chunk_map()
+{
+    mc_proxy::ChunkMap map{};
+    assert(!mc_proxy::GetChunkMap(1, map));
+    assert(mc_proxy::GetChunkMap(0, map));
+    assert(map.x == 0 && map.z == 0 && map.cached[0]);
+    assert(std::count(map.cached.begin(), map.cached.end(), true) == 3);
+
+    std::array<std::uint16_t, 24 * 256> states{};
+    int y0 = -49;
+    using Result = mc_proxy::MapChunkResult;
+    assert(mc_proxy::ReadMapChunk(0, map.world, 5, 0, y0, states) == Result::Missing);
+    assert(mc_proxy::ReadMapChunk(0, map.world - 1, -4, -4, y0, states) == Result::Missing);
+    assert(mc_proxy::ReadMapChunk(0, map.world, -4, -4, y0, states) == Result::Ok);
+    assert(y0 == -49);
+    for (int i = 0; i < static_cast<int>(states.size()); ++i) {
+        if (i < 256) assert(states[i] == 23);
+        else if (i < 17 * 256) assert(states[i] == 30 + (i - 256) % 3);
+        else assert(states[i] == 8000 + (i - 17 * 256) % 37);
+    }
+    y0 = -500;
+    assert(mc_proxy::ReadMapChunk(0, map.world, -4, -4, y0, states) == Result::Ok);
+    assert(y0 == -64);
+}
+
+static void check_default_binding()
+{
+    assert(mc_proxy::DefaultAccount() == 0 && mc_proxy::ForAccount(0));
+    mc_proxy::UpstreamStarted(0);
+    mc_proxy::TrackPosition(0, 0);
+    mc_proxy::ChunkMap previous{};
+    assert(mc_proxy::GetChunkMap(0, previous));
+
+    mc_proxy::SetDefaultAccount(1);
+    assert(mc_proxy::ForAccount(1) && !mc_proxy::ForAccount(0));
+    mc_proxy::TrackPosition(64, 32); // The previous account can still be winding down.
+    mc_proxy::ChunkMap next{};
+    assert(!mc_proxy::GetChunkMap(0, next) && !mc_proxy::GetChunkMap(1, next));
+    mc_proxy::UpstreamEnded();
+
+    mc_proxy::UpstreamStarted(1);
+    mc_proxy::TrackPosition(-1, 32);
+    assert(mc_proxy::GetChunkMap(1, next));
+    assert(next.x == -1 && next.z == 2 && next.world != previous.world);
+    assert(!mc_proxy::GetChunkMap(0, next));
+    mc_proxy::UpstreamEnded();
+    mc_proxy::SetDefaultAccount(0);
+}
+
 int main(int argc, char** argv) {
     if (argc != 3) return 2;
     check_tcp_timing();
     fixture_proxy_port = std::atoi(argv[2]);
     mc_proxy::Start("127.0.0.1");
+    check_default_binding();
     try {
         mc::MinecraftConnection upstream(mc_proxy::ForAccount(0));
         upstream.Connect("127.0.0.1", std::atoi(argv[1]), "FixtureBot");
@@ -70,6 +121,11 @@ int main(int argc, char** argv) {
         });
         std::string command;
         while (std::getline(std::cin, command)) {
+            if (command == "chunk-map") {
+                check_chunk_map();
+                std::cout << "map ok" << std::endl;
+                continue;
+            }
             if (command == "latency") {
                 mc_proxy_latency::Sample sample;
                 const auto snapshot = mc_proxy_latency::Read(&sample, 1, nullptr);

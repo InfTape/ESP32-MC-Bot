@@ -146,6 +146,27 @@ def wait_ready():
     raise AssertionError("bot session did not become ready again")
 
 
+def map_chunk():
+    def section(bits, palette, state):
+        if not bits:
+            return bytes(2) + b"\0" + vint(palette[0]) + bytes(2)
+        data = bytearray(bytes(2) + bytes([bits]))
+        if palette:
+            data += vint(len(palette)) + b"".join(map(vint, palette))
+        per_word = 64 // bits
+        for start in range(0, 4096, per_word):
+            word = sum(state(i) << ((i - start) * bits)
+                       for i in range(start, min(4096, start + per_word)))
+            data += struct.pack(">Q", word)
+        return data + bytes(2)  # Uniform biome.
+
+    slabs = section(0, [23], None)
+    slabs += section(4, [30, 31, 32], lambda i: i % 3)
+    slabs += section(15, None, lambda i: 8000 + i % 37)
+    slabs += section(0, [0], None) * 21
+    return struct.pack(">ii", -4, -4) + b"\0" + vint(len(slabs)) + slabs
+
+
 def run(upstream_server, command):
     upstream, _ = upstream_server.accept()
     with upstream:
@@ -177,12 +198,14 @@ def run(upstream_server, command):
 
         # Some servers send far more chunks than the requested view distance.
         nearby_ring = [struct.pack(">ii", x, 0) + chunk[8:] for x in (3, 5, 8, 12)]
+        nearby_ring.insert(1, map_chunk())
         distant_flood = [struct.pack(">ii", x, 0) + chunk[8:] for x in range(13, 660)]
         replayed_chunks = [chunk, *nearby_ring]
         upstream.sendall(wire(12) + wire(44, chunk) + b"".join(
             wire(44, item) for item in (*reversed(nearby_ring), *distant_flood)
         ) + b"".join(wire(8, delta) for delta in deltas) + wire(11, vint(1 + len(nearby_ring) + len(distant_flood))))
         expect(upstream, 10)
+        assert command("chunk-map") == "map ok"
 
         with socket.socket() as unauthorized:
             unauthorized.bind(("127.0.0.2", 0))
@@ -262,7 +285,7 @@ def run(upstream_server, command):
             upstream.sendall(wire(4, b"reconfig"))
             expect(upstream, 4, b"reconfig")
 
-        print("PASS: source IP, protocol gate, configuration/large-chunk replay, bidirectional relay,"
+        print("PASS: source IP, protocol gate, radius-4 chunk map, configuration/large-chunk replay, bidirectional relay,"
               " takeover/rejoin, congestion recovery, and upstream reconfiguration")
 
 

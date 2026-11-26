@@ -8,3 +8,4 @@ sdkconfig.old
 captures/
 __pycache__/
 *.py[cod]
+main/dashboard_materials.local.js.gz

@@ -245,12 +245,15 @@ struct Session {
     std::atomic_bool controls{false};
     std::atomic_bool active{false};
     bool bot_connected = false;
+    std::size_t default_account = CONFIG_MC_PROXY_ACCOUNT - 1;
+    bool current_binding = false;
     bool config_finished = false;
     bool replay_valid = true;
     bool has_position = false;
     bool in_bundle = false;
     bool delivering_bundle = false;
     int32_t center_x = 0, center_z = 0;
+    uint32_t world_revision = 0;
     int compression = -1;
     Frame login;
     Frame join;
@@ -298,10 +301,16 @@ struct Session {
         has_position = false;
         in_bundle = false;
         delivering_bundle = false;
-        chunks.clear();
-        world_bytes = 0;
+        ClearChunks();
         play_state.clear();
         state_bytes = 0;
+    }
+
+    void ClearChunks()
+    {
+        ++world_revision;
+        chunks.clear();
+        world_bytes = 0;
     }
 
     void ClearConfig()
@@ -314,7 +323,7 @@ struct Session {
 
     const char* ReplayUnavailable() const
     {
-        if (!bot_connected || !login) return "Waiting for the upstream account to log in";
+        if (!current_binding || !bot_connected || !login) return "Waiting for the upstream account to log in";
         if (!replay_valid) return "The upstream replay is unavailable until the account reconnects";
         if (!config_finished || !join) return "Waiting for the upstream account to enter the world";
         if (!has_position) return "Waiting for the upstream player position";
@@ -414,7 +423,7 @@ struct Session {
 };
 
 Session s;
-bool s_listening = false;
+std::atomic_bool s_listening{false};
 
 bool ConfigPacket(int id)
 {
@@ -884,19 +893,108 @@ void Start(const std::string& device_ip)
     s_listening = true;
     if (!mc_proxy_latency::Start())
         ESP_LOGW(kTag, "Insufficient PSRAM for proxy latency diagnostics");
-    ESP_LOGI(kTag, "Minecraft proxy listening on %s:%d, account %d",
-             device_ip.c_str(), CONFIG_MC_PROXY_PORT, CONFIG_MC_PROXY_ACCOUNT);
+    ESP_LOGI(kTag, "Minecraft proxy listening on %s:%d, account %u",
+             device_ip.c_str(), CONFIG_MC_PROXY_PORT, static_cast<unsigned>(DefaultAccount() + 1));
+}
+
+bool Available()
+{
+    return s_listening.load();
+}
+
+std::size_t DefaultAccount()
+{
+    const std::lock_guard lock(s.mutex);
+    return s.default_account;
+}
+
+void SetDefaultAccount(const std::size_t account)
+{
+    const std::lock_guard lock(s.mutex);
+    if (s.default_account == account) return;
+    s.default_account = account;
+    s.current_binding = false;
+    s.DropClient();
+    s.ClearConfig();
+    s.login.reset();
 }
 
 bool ForAccount(std::size_t account)
 {
-    return s_listening && account + 1 == CONFIG_MC_PROXY_ACCOUNT;
+    return Available() && account == DefaultAccount();
 }
 
-void UpstreamStarted()
+bool GetChunkMap(std::size_t account, ChunkMap& map)
+{
+    std::lock_guard lock(s.mutex);
+    if (!Available() || account != s.default_account || !s.current_binding || !s.has_position)
+        return false;
+    map = {s.center_x, s.center_z, s.world_revision, {}};
+    for (const auto& chunk : s.chunks) {
+        if (s.ChunkDistance(chunk.x, chunk.z) > mc::kViewDistance) continue;
+        const int x = chunk.x - map.x + mc::kViewDistance;
+        const int z = chunk.z - map.z + mc::kViewDistance;
+        map.cached[z * kMapDiameter + x] = true;
+    }
+    return true;
+}
+
+MapChunkResult ReadMapChunk(std::size_t account, uint32_t world, int32_t x,
+                            int32_t z, int& y0, std::span<uint16_t> states)
+{
+    Frame frame;
+    int compression;
+    {
+        std::lock_guard lock(s.mutex);
+        if (!Available() || account != s.default_account || !s.current_binding ||
+            world != s.world_revision || !s.has_position ||
+            s.ChunkDistance(x, z) > mc::kViewDistance)
+            return MapChunkResult::Missing;
+        const auto chunk = std::find_if(s.chunks.begin(), s.chunks.end(), [&](const Chunk& c) {
+            return c.x == x && c.z == z;
+        });
+        if (chunk == s.chunks.end()) return MapChunkResult::Missing;
+        frame = chunk->frame;
+        compression = s.compression;
+    }
+
+    // Hold only this chunk alive. Inflate outside the relay mutex, in PSRAM.
+    try {
+        auto body = std::span<const uint8_t>(frame->data, frame->size);
+        std::size_t offset = 0;
+        ReadVarInt(body, offset);  // wire length
+        const int length = compression < 0 ? 0 : ReadVarInt(body, offset);
+        if (length < 0 || length > CONFIG_MC_MAX_FRAME_LENGTH)
+            return MapChunkResult::Invalid;
+        body = body.subspan(offset);
+        std::unique_ptr<uint8_t, decltype(&free)> plain(nullptr, &free);
+        if (length > 0) {
+            plain.reset(static_cast<uint8_t*>(
+                heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+            if (!plain) return MapChunkResult::NoMemory;
+            uLongf size = length;
+            const int result = uncompress(plain.get(), &size, body.data(), body.size());
+            if (result == Z_MEM_ERROR) return MapChunkResult::NoMemory;
+            if (result != Z_OK || size != static_cast<uLongf>(length))
+                return MapChunkResult::Invalid;
+            body = {plain.get(), size};
+        }
+        offset = 0;
+        if (ReadVarInt(body, offset) != kChunk ||
+            !mc::DecodeChunkSlab(body.subspan(offset), y0, states))
+            return MapChunkResult::Invalid;
+        const std::lock_guard lock(s.mutex);
+        return world == s.world_revision ? MapChunkResult::Ok : MapChunkResult::Missing;
+    } catch (const std::exception&) {
+        return MapChunkResult::Invalid;
+    }
+}
+
+void UpstreamStarted(const std::size_t account)
 {
     std::lock_guard lock(s.mutex);
     s.bot_connected = true;
+    s.current_binding = account == s.default_account;
     s.replay_valid = true;
 }
 
@@ -908,6 +1006,7 @@ void UpstreamEnded()
     s.login.reset();
     s.compression = -1;
     s.bot_connected = false;
+    s.current_binding = false;
 }
 
 void FrameDropped()
@@ -934,6 +1033,7 @@ ObservedFrame ObserveFrame(Stage stage, int32_t compression, const Bytes& frame,
         if (stage == Stage::Play && id == kPingResult && header.payload_prefix.size() == 8)
             mc_proxy_latency::Received(mc::ReadInt64(header.payload_prefix, 0), arrived_us);
         std::lock_guard lock(s.mutex);
+        if (!s.current_binding) return observed;
         s.compression = compression;
         if (stage == Stage::Login) {
             if (id == kLoginSuccess && frame.size() <= kBootstrapPacketBytes)
@@ -976,8 +1076,7 @@ ObservedFrame ObserveFrame(Stage stage, int32_t compression, const Bytes& frame,
             } else {
                 s.replay_valid = false;
             }
-            s.chunks.clear();
-            s.world_bytes = 0;
+            s.ClearChunks();
             s.has_position = false;
         } else if (id == kForgetChunk) {
             s.ForgetChunk(ReadInt32(header.payload_prefix, 4), ReadInt32(header.payload_prefix, 0));

@@ -59,7 +59,7 @@ void AppendVarInt(Bytes& output, const std::int32_t value)
     } while (current != 0);
 }
 
-std::int32_t ReadVarInt(const Bytes& input, std::size_t& offset)
+std::int32_t ReadVarInt(std::span<const std::uint8_t> input, std::size_t& offset)
 {
     std::uint32_t result = 0;
     for (unsigned int i = 0; i < 5; ++i) {
@@ -526,14 +526,16 @@ struct MutexGuard {
 };
 } // namespace
 
-MinecraftConnection::MinecraftConnection(const bool proxy_enabled)
+MinecraftConnection::MinecraftConnection(const bool proxy_enabled, const std::size_t account)
     : proxy_enabled_(proxy_enabled)
 {
     send_mutex_ = xSemaphoreCreateRecursiveMutex();
     if (send_mutex_ == nullptr)
         throw std::runtime_error("failed to create send mutex");
 #if CONFIG_MC_PROXY_ENABLE
-    if (proxy_enabled_) mc_proxy::UpstreamStarted();
+    if (proxy_enabled_) mc_proxy::UpstreamStarted(account);
+#else
+    (void)account;
 #endif
 }
 
@@ -621,8 +623,10 @@ void MinecraftConnection::Connect(const std::string& host, const std::uint16_t p
     ESP_LOGI(TAG, "[login] sent Login Start as %s", username.c_str());
 }
 
-void MinecraftConnection::Run(const volatile bool& running)
+void MinecraftConnection::Run(const volatile bool& running,
+                              const std::function<void()>& on_join)
 {
+    bool joined = false;
     while (running) {
 #if CONFIG_MC_PROXY_ENABLE
         if (proxy_enabled_) {
@@ -640,7 +644,13 @@ void MinecraftConnection::Run(const volatile bool& running)
         switch (state_) {
         case State::Login:         HandleLogin(pid, packet, offset);         break;
         case State::Configuration: HandleConfiguration(pid, packet, offset); break;
-        case State::Play:          HandlePlay(pid, packet, offset);           break;
+        case State::Play:
+            HandlePlay(pid, packet, offset);
+            if (!joined && pid == PacketId::PlayClientbound::Login) {
+                joined = true;
+                if (on_join) on_join();
+            }
+            break;
         }
     }
 }
@@ -1041,7 +1051,7 @@ void MinecraftConnection::SendConfigurationIdentity()
     // Client Information
     Bytes info;
     AppendString(info, "en_US");
-    info.push_back(4);          // view distance
+    info.push_back(kViewDistance); // view distance
     AppendVarInt(info, 0);      // chat mode: disabled
     info.push_back(1);          // chat colours
     info.push_back(0);          // displayed skin parts: none
@@ -1433,7 +1443,7 @@ namespace {
 
 // 有界游标：解析 sections 缓冲（调色板容器），不抛异常
 struct ChunkCursor {
-    const Bytes& b;
+    std::span<const std::uint8_t> b;
     std::size_t  pos;
     bool U8(std::uint8_t* v) { if (pos >= b.size()) return false; *v = b[pos++]; return true; }
     bool VarInt(std::int32_t* v) {
@@ -1459,15 +1469,17 @@ inline std::size_t PalettedLongs(const int bpe, const int entries)
 /// 跳过一个调色板容器；threshold = 间接调色板的 bpe 上限（方块 8，生物群系 3）。
 /// want_index >= 0 时顺带取出该索引的值到 *out
 bool WalkPaletted(ChunkCursor& c, const int entries, const int indirect_max,
-                  const int want_index, std::int32_t* out)
+                  const int want_index, std::int32_t* out,
+                  std::span<std::uint16_t> slab = {})
 {
     std::uint8_t bpe = 0;
-    if (!c.U8(&bpe)) return false;
+    if (!c.U8(&bpe) || bpe > 31) return false;
 
     if (bpe == 0) {                       // 单值调色板
         std::int32_t value = 0;
         if (!c.VarInt(&value)) return false;
-        if (want_index >= 0) *out = value;
+        if (out) *out = value;
+        std::ranges::fill(slab, static_cast<std::uint16_t>(value));
         return true;
     }
 
@@ -1485,65 +1497,110 @@ bool WalkPaletted(ChunkCursor& c, const int entries, const int indirect_max,
     if (!c.Skip(longs * 8)) return false;
 
     if (want_index >= 0) {
-        const std::size_t li  = static_cast<std::size_t>(want_index) / per_long;
-        const int shift       = (want_index % per_long) * bpe;
-        std::uint64_t word = 0;
-        for (int i = 0; i < 8; ++i)       // 大端 long
-            word = (word << 8U) | c.b[data_start + li * 8 + static_cast<std::size_t>(i)];
-        std::int32_t v = static_cast<std::int32_t>(
-            (word >> static_cast<unsigned>(shift)) & ((1ULL << bpe) - 1));
-        if (palette_len >= 0)
-            v = (v < palette_len) ? palette[v] : 0;
-        if (out != nullptr) *out = v;
+        const int end = want_index + (out ? 1 : static_cast<int>(slab.size()));
+        const std::uint64_t mask = (1ULL << bpe) - 1;
+        for (int index = want_index; index < end;) {
+            const auto li = static_cast<std::size_t>(index / per_long);
+            std::uint64_t word = 0;
+            for (std::uint8_t byte : c.b.subspan(data_start + li * 8, 8))
+                word = (word << 8U) | byte;
+            word >>= (index % per_long) * bpe;
+            const int word_end = std::min(end, (index / per_long + 1) * per_long);
+            for (; index < word_end; ++index, word >>= bpe) {
+                auto value = static_cast<std::int32_t>(word & mask);
+                if (palette_len >= 0) value = value < palette_len ? palette[value] : 0;
+                if (out) *out = value;
+                else slab[index - want_index] = static_cast<std::uint16_t>(value);
+            }
+        }
     }
     return true;
 }
 
 /// 走一个 section（方块计数 + 方块容器 + 生物群系容器）。
 /// want_block >= 0：取出该方块索引的状态 ID
-bool WalkSection(ChunkCursor& c, const int want_block, std::int32_t* out)
+bool WalkSection(ChunkCursor& c, const int want_block, std::int32_t* out,
+                 std::span<std::uint16_t> slab = {})
 {
     if (!c.Skip(2)) return false;                       // block count (short)
-    if (!WalkPaletted(c, 4096, 8, want_block, out)) return false;   // 方块
+    if (!WalkPaletted(c, 4096, 8, want_block, out, slab)) return false; // 方块
     return WalkPaletted(c, 64, 3, -1, nullptr);         // 生物群系（仅跳过）
 }
 
+std::span<const std::uint8_t> ChunkSections(std::span<const std::uint8_t> payload)
+{
+    ChunkCursor cursor{payload, 0};
+    std::int32_t count = 0;
+    if (!cursor.Skip(8) || !cursor.VarInt(&count) || count < 0) return {};
+    for (int i = 0; i < count; ++i) {
+        std::int32_t type = 0, longs = 0;
+        if (!cursor.VarInt(&type) || !cursor.VarInt(&longs) || longs < 0 ||
+            static_cast<std::size_t>(longs) > (payload.size() - cursor.pos) / 8)
+            return {};
+        cursor.Skip(static_cast<std::size_t>(longs) * 8);
+    }
+    std::int32_t size = 0;
+    if (!cursor.VarInt(&size) || size <= 0 ||
+        static_cast<std::size_t>(size) > payload.size() - cursor.pos)
+        return {};
+    return payload.subspan(cursor.pos, size);
+}
+
+int CountSections(std::span<const std::uint8_t> data)
+{
+    ChunkCursor cursor{data, 0};
+    int sections = 0;
+    while (cursor.pos < data.size()) {
+        if (!WalkSection(cursor, -1, nullptr)) return 0;
+        ++sections;
+    }
+    return sections;
+}
+
+int ChunkBaseY(int sections)
+{
+    return sections == 24 ? -64 : 0;
+}
+
 } // namespace
+
+bool DecodeChunkSlab(std::span<const std::uint8_t> payload, int& y0,
+                     std::span<std::uint16_t> states)
+{
+    const auto data = ChunkSections(payload);
+    const int sections = CountSections(data);
+    if (states.empty() || states.size() % 256 || states.size() / 256 > sections * 16U)
+        return false;
+    const int count = static_cast<int>(states.size() / 256);
+    const int base = ChunkBaseY(sections);
+    y0 = std::clamp(y0, base, base + sections * 16 - count);
+    const int first = y0 - base, end = first + count;
+    ChunkCursor cursor{data, 0};
+    for (int row = 0; row < end; row += 16) {
+        const int lo = std::max(row, first), hi = std::min(row + 16, end);
+        if (lo >= hi) {
+            if (!WalkSection(cursor, -1, nullptr)) return false;
+        } else if (!WalkSection(cursor, (lo - row) * 256, nullptr,
+                                states.subspan((lo - first) * 256, (hi - lo) * 256))) {
+            return false;
+        }
+    }
+    return true;
+}
 
 void MinecraftConnection::ParseChunkPacket(const Bytes& pkt, std::size_t off)
 {
     const std::int32_t cx = ReadInt32(pkt, off);
     const std::int32_t cz = ReadInt32(pkt, off + 4);
-    off += 8;
 
     std::int32_t my_cx = 0, my_cz = 0;
     if (!CurrentChunk(&my_cx, &my_cz) || cx != my_cx || cz != my_cz)
         return;   // 只缓存自己脚下的区块
 
-    // 跳过 heightmaps（1.21.5+：VarInt 数量 ×（类型 + 长度 + longs））
-    std::int32_t hm_count = ReadVarInt(pkt, off);
-    for (std::int32_t i = 0; i < hm_count; ++i) {
-        ReadVarInt(pkt, off);                            // type
-        const std::int32_t longs = ReadVarInt(pkt, off);
-        if (longs < 0 ||
-            pkt.size() - off < static_cast<std::size_t>(longs) * 8)
-            return;
-        off += static_cast<std::size_t>(longs) * 8;
-    }
-
-    const std::int32_t data_size = ReadVarInt(pkt, off);
-    if (data_size < 0 || pkt.size() - off < static_cast<std::size_t>(data_size))
-        return;
-
-    Bytes data(pkt.begin() + static_cast<std::ptrdiff_t>(off),
-               pkt.begin() + static_cast<std::ptrdiff_t>(off + data_size));
-
-    // 走一遍数一下 section 数，顺带验证格式
-    ChunkCursor cursor{data, 0};
-    std::int32_t sections = 0;
-    while (cursor.pos < data.size() && WalkSection(cursor, -1, nullptr))
-        ++sections;
+    const auto data = ChunkSections(std::span(pkt).subspan(off));
+    const int sections = CountSections(data);
     if (sections == 0) return;
+    Bytes saved(data.begin(), data.end());
 
     {
         const MutexGuard guard(send_mutex_);
@@ -1551,10 +1608,10 @@ void MinecraftConnection::ParseChunkPacket(const Bytes& pkt, std::size_t off)
         chunk_.cx       = cx;
         chunk_.cz       = cz;
         chunk_.sections = sections;
-        chunk_.data     = std::move(data);
+        chunk_.data     = std::move(saved);
     }
     ESP_LOGI(TAG, "[chunk] cached own chunk (%" PRId32 ", %" PRId32 "): %" PRId32
-             " sections, %" PRId32 " B", cx, cz, sections, data_size);
+             " sections, %zu B", cx, cz, static_cast<std::int32_t>(sections), data.size());
 }
 
 MinecraftConnection::ChunkStatus MinecraftConnection::GetChunkStatus() const
@@ -1566,7 +1623,7 @@ MinecraftConnection::ChunkStatus MinecraftConnection::GetChunkStatus() const
     st.cx         = chunk_.cx;
     st.cz         = chunk_.cz;
     st.sections   = chunk_.sections;
-    st.base_y     = (chunk_.sections == 24) ? -64 : 0;
+    st.base_y     = ChunkBaseY(chunk_.sections);
     st.data_bytes = chunk_.data.size();
     if (has_position_) {
         const std::int32_t mx = static_cast<std::int32_t>(std::floor(x_ / 16.0));
@@ -1590,7 +1647,7 @@ int MinecraftConnection::GetColumnStates(std::uint16_t* out, const int max,
 
     const int lx = mx & 15;
     const int lz = mz & 15;
-    *base_y = (chunk_.sections == 24) ? -64 : 0;
+    *base_y = ChunkBaseY(chunk_.sections);
 
     int written = 0;
     ChunkCursor cursor{chunk_.data, 0};
@@ -1616,7 +1673,7 @@ bool MinecraftConnection::GetSlabLayer(const std::int32_t world_y, std::uint16_t
         static_cast<std::int32_t>(std::floor(z_ / 16.0)) != chunk_.cz)
         return false;
 
-    const std::int32_t base = (chunk_.sections == 24) ? -64 : 0;
+    const std::int32_t base = ChunkBaseY(chunk_.sections);
     const std::int32_t iy   = world_y - base;
     if (iy < 0 || iy >= chunk_.sections * 16) return false;
     const std::int32_t s  = iy / 16;
@@ -1626,17 +1683,7 @@ bool MinecraftConnection::GetSlabLayer(const std::int32_t world_y, std::uint16_t
     ChunkCursor cursor{chunk_.data, 0};
     for (std::int32_t i = 0; i < s; ++i)
         if (!WalkSection(cursor, -1, nullptr)) return false;
-    const std::size_t sec_start = cursor.pos;
-
-    for (int lz = 0; lz < 16; ++lz) {
-        for (int lx = 0; lx < 16; ++lx) {
-            ChunkCursor c2{chunk_.data, sec_start};
-            std::int32_t state = 0;
-            if (!WalkSection(c2, (ly * 16 + lz) * 16 + lx, &state)) return false;
-            out[lz * 16 + lx] = static_cast<std::uint16_t>(state);
-        }
-    }
-    return true;
+    return WalkSection(cursor, ly * 256, nullptr, {out, 256});
 }
 
 void MinecraftConnection::GetInventory(InventoryView* out) const

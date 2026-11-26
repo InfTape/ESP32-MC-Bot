@@ -7,9 +7,11 @@
 //   GET  /inventory → 背包 JSON（46 槽窗口 0 + 主手选中位）
 //   POST /hold      → 请求体 = 快捷栏槽位 0-8，切换主手持有物
 //   GET  /chunk     → 所在区块缓存 + bot 脚下方块柱（连续段压缩）
+//   GET  /chunks    → 可视半径内的代理区块缓存清单
 //   GET  /blocks    → ?y0=&count=（≤64 层）：16×16×count 方块状态 ID，
 //                     uint16 LE 二进制流（512B/层流式发送），三维视图数据源
 //   GET  /blockmap.js → 状态区间→方块名映射表（flash 常量，浏览器长缓存）
+//   GET  /materials.js → 可选的网页材质图集
 //   POST /say       → 请求体 = 聊天内容（UTF-8 纯文本，≤256 字节）
 //   POST /cmd       → 请求体 = 指令（开头的 '/' 可有可无，≤256 字节）
 //   POST /jump      → 跳跃一次（原版跳跃曲线，约 0.6 秒）
@@ -29,6 +31,8 @@
 
 #if CONFIG_MC_HTTP_ENABLE
 
+#include <algorithm>
+#include <charconv>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -44,6 +48,7 @@
 
 #include "bot_control.hpp"
 #include "account_manager.hpp"
+#include "mc_proxy.hpp"
 #include "mc_proxy_latency.hpp"
 #include "cJSON.h"
 #include "log_buffer.hpp"
@@ -70,6 +75,10 @@ static const char* TAG = "http_ctl";
 // EMBED_TXTFILES 注入的网页与方块映射表（NUL 结尾）
 extern const char kIndexHtml[] asm("_binary_index_html_start");
 extern const char kBlockMapJs[] asm("_binary_block_map_js_start");
+#ifdef MC_DASHBOARD_MATERIALS_EMBEDDED
+extern const char kDashboardMaterialsStart[] asm("_binary_dashboard_materials_local_js_gz_start");
+extern const char kDashboardMaterialsEnd[] asm("_binary_dashboard_materials_local_js_gz_end");
+#endif
 
 // 聊天内容上限：256 字节 UTF-8 必然 ≤ 256 个 UTF-16 单元，
 // 不会触发 Minecraft 协议的 256 字符聊天上限（超限会被服务器踢出）
@@ -193,9 +202,12 @@ static esp_err_t index_get(httpd_req_t* req)
 static esp_err_t accounts_get(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
-    char json[768];
+    const auto proxy = account_manager::GetProxyAccount();
+    const std::string proxy_slot = proxy ? std::to_string(*proxy) : "null";
+    char json[832];
     std::size_t used = static_cast<std::size_t>(
-        snprintf(json, sizeof(json), "{\"ok\":true,\"accounts\":["));
+        snprintf(json, sizeof(json), "{\"ok\":true,\"proxy_slot\":%s,\"accounts\":[",
+                 proxy_slot.c_str()));
     for (std::size_t i = 0; i < account_manager::kMaxAccounts; ++i) {
         account_manager::AccountInfo info{};
         account_manager::GetInfo(i, &info);
@@ -221,6 +233,12 @@ static esp_err_t accounts_get(httpd_req_t* req)
     return send_json(req, "200 OK", json);
 }
 
+static bool valid_account_slot(const cJSON* slot)
+{
+    return cJSON_IsNumber(slot) && slot->valuedouble == slot->valueint &&
+           slot->valueint >= 0 && slot->valueint < static_cast<int>(account_manager::kMaxAccounts);
+}
+
 static esp_err_t account_update_post(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
@@ -236,25 +254,21 @@ static esp_err_t account_update_post(httpd_req_t* req)
     cJSON* slot = cJSON_GetObjectItemCaseSensitive(root, "slot");
     cJSON* username = cJSON_GetObjectItemCaseSensitive(root, "username");
     cJSON* password = cJSON_GetObjectItemCaseSensitive(root, "password");
+    cJSON* expected_server = cJSON_GetObjectItemCaseSensitive(root, "expected_server");
     cJSON* enabled = cJSON_GetObjectItemCaseSensitive(root, "enabled");
     cJSON* auto_connect =
         cJSON_GetObjectItemCaseSensitive(root, "auto_connect");
 
-    if (!cJSON_IsNumber(slot) || !cJSON_IsString(username) ||
+    if (!valid_account_slot(slot) || !cJSON_IsString(username) ||
         !cJSON_IsBool(enabled) || !cJSON_IsBool(auto_connect) ||
-        (password != nullptr && !cJSON_IsString(password))) {
+        (password != nullptr && !cJSON_IsString(password)) ||
+        (expected_server != nullptr && !cJSON_IsString(expected_server))) {
         cJSON_Delete(root);
         return send_json(req, "400 Bad Request",
                          "{\"ok\":false,\"error\":\"missing or invalid fields\"}");
     }
 
     const int slot_number = slot->valueint;
-    if (slot_number < 0 ||
-        slot_number >= static_cast<int>(account_manager::kMaxAccounts)) {
-        cJSON_Delete(root);
-        return send_json(req, "400 Bad Request",
-                         "{\"ok\":false,\"error\":\"invalid account\"}");
-    }
     const std::string user = username->valuestring;
     std::string password_value;
     const std::string* password_ptr = nullptr;
@@ -262,10 +276,12 @@ static esp_err_t account_update_post(httpd_req_t* req)
         password_value = password->valuestring;
         password_ptr = &password_value;
     }
+    const std::string expected = expected_server ? expected_server->valuestring : "";
     std::string error;
     const bool ok = account_manager::Update(
         static_cast<std::size_t>(slot_number), user, password_ptr,
-        cJSON_IsTrue(enabled), cJSON_IsTrue(auto_connect), &error);
+        cJSON_IsTrue(enabled), cJSON_IsTrue(auto_connect), &error,
+        expected_server ? &expected : nullptr);
     cJSON_Delete(root);
     if (!ok) {
         char response[192];
@@ -296,6 +312,110 @@ static esp_err_t account_disconnect_post(httpd_req_t* req)
     return send_json(req, "200 OK", "{\"ok\":true}");
 }
 
+static esp_err_t account_delete_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+    char body[128];
+    if (!read_body(req, body, sizeof(body)))
+        return send_json(req, "413 Payload Too Large", "{\"ok\":false,\"error\":\"请求体过大\"}");
+    const std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_Parse(body), &cJSON_Delete);
+    const cJSON* slot = cJSON_GetObjectItemCaseSensitive(root.get(), "slot");
+    const cJSON* user = cJSON_GetObjectItemCaseSensitive(root.get(), "expected_username");
+    if (!valid_account_slot(slot) || !cJSON_IsString(user))
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"请选择要删除的账号\"}");
+    using account_manager::DeleteResult;
+    switch (account_manager::Delete(slot->valueint, user->valuestring)) {
+        case DeleteResult::Deleted:
+            return send_json(req, "200 OK", "{\"ok\":true}");
+        case DeleteResult::AccountChanged:
+            return send_json(req, "409 Conflict", "{\"ok\":false,\"error\":\"账号已变更，请刷新列表\"}");
+        case DeleteResult::SaveFailed:
+            return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"无法保存删除操作\"}");
+    }
+    return ESP_FAIL;
+}
+
+static esp_err_t proxy_default_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+    char body[64];
+    if (!read_body(req, body, sizeof(body)))
+        return send_json(req, "413 Payload Too Large", "{\"ok\":false,\"error\":\"请求体过大\"}");
+    const std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_Parse(body), &cJSON_Delete);
+    const cJSON* slot = cJSON_GetObjectItemCaseSensitive(root.get(), "slot");
+    if (!valid_account_slot(slot))
+        return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"请选择代理账号槽\"}");
+    using account_manager::ProxyUpdate;
+    switch (account_manager::UpdateProxyAccount(slot->valueint)) {
+        case ProxyUpdate::Changed:
+            return send_json(req, "200 OK", "{\"ok\":true,\"changed\":true}");
+        case ProxyUpdate::Unchanged:
+            return send_json(req, "200 OK", "{\"ok\":true,\"changed\":false}");
+        case ProxyUpdate::Unavailable:
+            return send_json(req, "409 Conflict", "{\"ok\":false,\"error\":\"设备的代理监听未启动\"}");
+        case ProxyUpdate::Invalid:
+            return send_json(req, "400 Bad Request", "{\"ok\":false,\"error\":\"所选账号槽尚未配置\"}");
+        case ProxyUpdate::SaveFailed:
+            return send_json(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"无法保存默认代理账号\"}");
+    }
+    return ESP_FAIL;
+}
+
+static std::string server_fields(const account_manager::ServerConfig& server)
+{
+    return "\"host\":\"" + json_escape(server.host) + "\",\"port\":" +
+           std::to_string(server.port) + ",\"address\":\"" + json_escape(server.Address()) + '"';
+}
+
+static esp_err_t send_server_config(httpd_req_t* req, bool changed)
+{
+    const auto server = account_manager::GetServer();
+    std::string json = "{\"ok\":true," + server_fields(server) +
+        ",\"changed\":" + (changed ? "true" : "false") + ",\"history\":[";
+    bool first = true;
+    for (const auto& entry : account_manager::GetServerHistory()) {
+        if (!first) json += ',';
+        json += '{' + server_fields(entry) + '}';
+        first = false;
+    }
+    json += "]}";
+    return send_json(req, "200 OK", json.c_str());
+}
+
+static esp_err_t server_get(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+    return send_server_config(req, false);
+}
+
+static esp_err_t server_update_post(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+    char body[384];
+    if (!read_body(req, body, sizeof(body)))
+        return send_json(req, "413 Payload Too Large",
+                         "{\"ok\":false,\"error\":\"server payload too large\"}");
+
+    const std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_Parse(body), &cJSON_Delete);
+    const cJSON* host = cJSON_GetObjectItemCaseSensitive(root.get(), "host");
+    const cJSON* port = cJSON_GetObjectItemCaseSensitive(root.get(), "port");
+    if (!cJSON_IsString(host) || !cJSON_IsNumber(port) ||
+        port->valueint < 1 || port->valueint > 65535 || port->valuedouble != port->valueint)
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"enter a host and a port from 1 to 65535\"}");
+
+    using account_manager::ServerUpdate;
+    const auto result = account_manager::UpdateServer(host->valuestring,
+        static_cast<std::uint16_t>(port->valueint));
+    if (result == ServerUpdate::Invalid)
+        return send_json(req, "400 Bad Request",
+                         "{\"ok\":false,\"error\":\"enter a valid hostname or IP address\"}");
+    if (result == ServerUpdate::SaveFailed)
+        return send_json(req, "500 Internal Server Error",
+                         "{\"ok\":false,\"error\":\"could not save server settings\"}");
+    return send_server_config(req, result == ServerUpdate::Changed);
+}
+
 static esp_err_t status_get(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
@@ -307,13 +427,14 @@ static esp_err_t status_get(httpd_req_t* req)
     const long long uptime_s = esp_timer_get_time() / 1000000LL;
 
     const std::string rank = json_escape(st.rank);
-    char json[896];
+    const std::string server = json_escape(account_manager::GetServer().Address());
+    char json[1152];
     snprintf(json, sizeof(json),
              "{\"ok\":true,\"connected\":%s,\"state\":\"%s\",\"action\":\"%s\","
              "\"has_pos\":%s,\"pos\":[%.2f,%.2f,%.2f],\"entities\":%u,\"uptime_s\":%lld,"
              "\"heap_free\":%u,\"heap_min\":%u,"
              "\"rx_kib\":%llu,\"keepalives\":%llu,\"pings\":%llu,"
-             "\"server\":\"%s:%d\",\"username\":\"%s\",\"rank\":\"%s\"}",
+             "\"server\":\"%s\",\"username\":\"%s\",\"rank\":\"%s\"}",
              st.connected ? "true" : "false", st.state, st.action,
              st.has_pos ? "true" : "false", st.x, st.y, st.z,
              static_cast<unsigned>(st.entities), uptime_s,
@@ -322,7 +443,7 @@ static esp_err_t status_get(httpd_req_t* req)
              static_cast<unsigned long long>(st.rx_bytes / 1024ULL),
              static_cast<unsigned long long>(st.keepalives),
              static_cast<unsigned long long>(st.pings),
-             CONFIG_MC_HOST, CONFIG_MC_PORT, info.username, rank.c_str());
+             server.c_str(), info.username, rank.c_str());
     return send_json(req, "200 OK", json);
 }
 
@@ -639,45 +760,120 @@ static esp_err_t blockmap_get(httpd_req_t* req)
     return httpd_resp_send(req, kBlockMapJs, HTTPD_RESP_USE_STRLEN);
 }
 
-static esp_err_t blocks_get(httpd_req_t* req)
+static esp_err_t materials_get(httpd_req_t* req)
+{
+    httpd_resp_set_type(req, "text/javascript; charset=utf-8");
+#ifdef MC_DASHBOARD_MATERIALS_EMBEDDED
+    httpd_resp_set_hdr(req, "Cache-Control", "max-age=86400");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    return httpd_resp_send(req, kDashboardMaterialsStart,
+                           kDashboardMaterialsEnd - kDashboardMaterialsStart);
+#else
+    return httpd_resp_sendstr(req, "const DASHBOARD_MATERIALS = null;");
+#endif
+}
+
+static esp_err_t chunks_get(httpd_req_t* req)
 {
     if (!auth_ok(req)) return reject_unauthorized(req);
-
-    mc::MinecraftConnection::ChunkStatus st{};
-    const std::size_t account = account_index(req);
-    if (!bot_control::GetChunk(&st, account) || !st.cached || !st.current)
-        return send_json(req, "409 Conflict",
-                         "{\"ok\":false,\"error\":\"所在区块暂无缓存\"}");
-
-    long y0 = st.base_y, count = 24;
-    char query[64], value[16];
-    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
-        if (httpd_query_key_value(query, "y0", value, sizeof(value)) == ESP_OK)
-            y0 = strtol(value, nullptr, 10);
-        if (httpd_query_key_value(query, "count", value, sizeof(value)) == ESP_OK)
-            count = strtol(value, nullptr, 10);
+#if CONFIG_MC_PROXY_ENABLE
+    const auto account = account_index(req);
+    if (mc_proxy::ForAccount(account)) {
+        mc_proxy::ChunkMap map{};
+        if (!mc_proxy::GetChunkMap(account, map))
+            return send_json(req, "409 Conflict",
+                             "{\"error\":\"等待位置同步…\"}");
+        char cached[mc_proxy::kMapDiameter * mc_proxy::kMapDiameter + 1];
+        for (std::size_t i = 0; i < map.cached.size(); ++i)
+            cached[i] = map.cached[i] ? '1' : '0';
+        cached[map.cached.size()] = '\0';
+        char json[sizeof(cached) + 128];
+        snprintf(json, sizeof(json),
+                 "{\"cx\":%" PRId32 ",\"cz\":%" PRId32 ",\"radius\":%" PRId32
+                 ",\"world\":%" PRIu32 ",\"cached\":\"%s\"}",
+                 map.x, map.z, mc::kViewDistance, map.world, cached);
+        return send_json(req, "200 OK", json);
     }
-    if (count < 1) count = 1;
-    if (count > 64) count = 64;
-    const long y_max = st.base_y + st.sections * 16;
-    if (y0 < st.base_y) y0 = st.base_y;
-    if (y0 + count > y_max) y0 = y_max - count;
+#endif
+    return send_json(req, "200 OK", "{\"radius\":0}");
+}
 
-    char hdr[4][16];
-    snprintf(hdr[0], sizeof(hdr[0]), "%ld", static_cast<long>(st.cx));
-    snprintf(hdr[1], sizeof(hdr[1]), "%ld", static_cast<long>(st.cz));
-    snprintf(hdr[2], sizeof(hdr[2]), "%ld", y0);
-    snprintf(hdr[3], sizeof(hdr[3]), "%ld", count);
+static void blocks_headers(httpd_req_t* req, char (&hdr)[4][16],
+                           std::int32_t cx, std::int32_t cz, int y0, int count)
+{
+    snprintf(hdr[0], sizeof(hdr[0]), "%" PRId32, cx);
+    snprintf(hdr[1], sizeof(hdr[1]), "%" PRId32, cz);
+    snprintf(hdr[2], sizeof(hdr[2]), "%d", y0);
+    snprintf(hdr[3], sizeof(hdr[3]), "%d", count);
     httpd_resp_set_type(req, "application/octet-stream");
     httpd_resp_set_hdr(req, "X-Chunk-X", hdr[0]);
     httpd_resp_set_hdr(req, "X-Chunk-Z", hdr[1]);
     httpd_resp_set_hdr(req, "X-Y0", hdr[2]);
     httpd_resp_set_hdr(req, "X-Count", hdr[3]);
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+}
+
+static esp_err_t blocks_get(httpd_req_t* req)
+{
+    if (!auth_ok(req)) return reject_unauthorized(req);
+
+    const std::size_t account = account_index(req);
+    char query[192]{};
+    httpd_req_get_url_query_str(req, query, sizeof(query));
+    const auto read_int = [&query](const char* key, auto& out) {
+        char value[16]{};
+        if (httpd_query_key_value(query, key, value, sizeof(value)) != ESP_OK) return false;
+        const char* end = value + strlen(value);
+        const auto result = std::from_chars(value, end, out);
+        return result.ec == std::errc{} && result.ptr == end;
+    };
+    int y0 = 0, count = 24;
+    const bool has_y0 = read_int("y0", y0);
+    read_int("count", count);
+    count = std::clamp(count, 1, 64);
+    char hdr[4][16];
+#if CONFIG_MC_PROXY_ENABLE
+    std::uint32_t world = 0;
+    if (read_int("world", world)) {
+        std::int32_t cx = 0, cz = 0;
+        if (!has_y0 || !read_int("cx", cx) || !read_int("cz", cz))
+            return send_json(req, "400 Bad Request",
+                             "{\"error\":\"需要区块坐标和起始 Y\"}");
+        if (!mc_proxy::ForAccount(account))
+            return send_json(req, "404 Not Found", "{\"error\":\"账号未启用代理区块缓存\"}");
+        const std::size_t size = static_cast<std::size_t>(count) * 256;
+        std::unique_ptr<std::uint16_t, decltype(&free)> states(
+            static_cast<std::uint16_t*>(
+                heap_caps_malloc(size * sizeof(std::uint16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+            &free);
+        if (!states)
+            return send_json(req, "503 Service Unavailable", "{\"error\":\"区块缓冲不足\"}");
+        switch (mc_proxy::ReadMapChunk(account, world, cx, cz, y0, {states.get(), size})) {
+            case mc_proxy::MapChunkResult::Missing:
+                return send_json(req, "404 Not Found", "{\"error\":\"区块暂无缓存\"}");
+            case mc_proxy::MapChunkResult::NoMemory:
+                return send_json(req, "503 Service Unavailable", "{\"error\":\"区块解压缓冲不足\"}");
+            case mc_proxy::MapChunkResult::Invalid:
+                return send_json(req, "422 Unprocessable Content", "{\"error\":\"区块数据无法解析\"}");
+            case mc_proxy::MapChunkResult::Ok:
+                blocks_headers(req, hdr, cx, cz, y0, count);
+                return httpd_resp_send(req, reinterpret_cast<const char*>(states.get()),
+                                       size * sizeof(std::uint16_t));
+        }
+    }
+#endif
+
+    mc::MinecraftConnection::ChunkStatus st{};
+    if (!bot_control::GetChunk(&st, account) || !st.cached || !st.current)
+        return send_json(req, "409 Conflict",
+                         "{\"ok\":false,\"error\":\"所在区块暂无缓存\"}");
+    count = std::min(count, static_cast<int>(st.sections * 16));
+    y0 = std::clamp(has_y0 ? y0 : st.base_y, st.base_y, st.base_y + st.sections * 16 - count);
+    blocks_headers(req, hdr, st.cx, st.cz, y0, count);
 
     // 逐层流式输出:常驻内存只有这 512 字节(httpd 任务串行,静态安全)
     static std::uint16_t layer[256];
-    for (long y = y0; y < y0 + count; ++y) {
+    for (int y = y0; y < y0 + count; ++y) {
         if (!bot_control::GetSlabLayer(
                 static_cast<std::int32_t>(y), layer, account))
             std::memset(layer, 0, sizeof(layer));   // 失效层补 air,保长度可预期
@@ -747,21 +943,16 @@ void http_server_start()
 #if CONFIG_MC_PROXY_ENABLE
     config.max_open_sockets -= 2;  // Proxy listener and one Minecraft client.
 #endif
-    config.max_uri_handlers = 24;
-
-    httpd_handle_t server = nullptr;
-    const esp_err_t err = httpd_start(&server, &config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
-        return;
-    }
-
     static const httpd_uri_t kRoutes[] = {
         { .uri = "/",          .method = HTTP_GET,  .handler = index_get,     .user_ctx = nullptr },
         { .uri = "/accounts",  .method = HTTP_GET,  .handler = accounts_get,  .user_ctx = nullptr },
         { .uri = "/account",   .method = HTTP_POST, .handler = account_update_post, .user_ctx = nullptr },
         { .uri = "/account/connect", .method = HTTP_POST, .handler = account_connect_post, .user_ctx = nullptr },
         { .uri = "/account/disconnect", .method = HTTP_POST, .handler = account_disconnect_post, .user_ctx = nullptr },
+        { .uri = "/account/delete", .method = HTTP_POST, .handler = account_delete_post, .user_ctx = nullptr },
+        { .uri = "/proxy/default", .method = HTTP_POST, .handler = proxy_default_post, .user_ctx = nullptr },
+        { .uri = "/server",    .method = HTTP_GET,  .handler = server_get,     .user_ctx = nullptr },
+        { .uri = "/server",    .method = HTTP_POST, .handler = server_update_post, .user_ctx = nullptr },
         { .uri = "/status",    .method = HTTP_GET,  .handler = status_get,    .user_ctx = nullptr },
         { .uri = "/log",       .method = HTTP_GET,  .handler = log_get,       .user_ctx = nullptr },
 #if CONFIG_MC_PROXY_ENABLE
@@ -769,8 +960,10 @@ void http_server_start()
 #endif
         { .uri = "/inventory", .method = HTTP_GET,  .handler = inventory_get, .user_ctx = nullptr },
         { .uri = "/chunk",     .method = HTTP_GET,  .handler = chunk_get,     .user_ctx = nullptr },
+        { .uri = "/chunks",    .method = HTTP_GET,  .handler = chunks_get,    .user_ctx = nullptr },
         { .uri = "/blocks",    .method = HTTP_GET,  .handler = blocks_get,    .user_ctx = nullptr },
         { .uri = "/blockmap.js", .method = HTTP_GET, .handler = blockmap_get, .user_ctx = nullptr },
+        { .uri = "/materials.js", .method = HTTP_GET, .handler = materials_get, .user_ctx = nullptr },
         { .uri = "/hold",      .method = HTTP_POST, .handler = hold_post,     .user_ctx = nullptr },
         { .uri = "/say",       .method = HTTP_POST, .handler = say_post,      .user_ctx = nullptr },
         { .uri = "/cmd",       .method = HTTP_POST, .handler = cmd_post,      .user_ctx = nullptr },
@@ -780,6 +973,13 @@ void http_server_start()
         { .uri = "/attack",    .method = HTTP_POST, .handler = attack_post,   .user_ctx = nullptr },
         { .uri = "/reconnect", .method = HTTP_POST, .handler = reconnect_post, .user_ctx = nullptr },
     };
+    config.max_uri_handlers = std::size(kRoutes);
+    httpd_handle_t server = nullptr;
+    const esp_err_t err = httpd_start(&server, &config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
+        return;
+    }
     for (const httpd_uri_t& route : kRoutes)
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &route));
 

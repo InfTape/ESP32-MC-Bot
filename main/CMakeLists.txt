@@ -36,3 +36,9 @@ idf_component_register(
         esp_timer
         json
 )
+
+set(dashboard_materials "${CMAKE_CURRENT_SOURCE_DIR}/dashboard_materials.local.js.gz")
+if(EXISTS "${dashboard_materials}")
+    target_add_binary_data(${COMPONENT_LIB} "${dashboard_materials}" BINARY)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE MC_DASHBOARD_MATERIALS_EMBEDDED)
+endif()

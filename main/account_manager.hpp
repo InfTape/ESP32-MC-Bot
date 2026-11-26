@@ -1,11 +1,27 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace account_manager {
 
 inline constexpr std::size_t kMaxAccounts = 2;
+inline constexpr std::size_t kMaxHostLength = 253;
+
+struct ServerConfig {
+    std::string host;
+    std::uint16_t port;
+
+    std::string Address() const;
+    bool operator==(const ServerConfig&) const = default;
+};
+
+enum class ServerUpdate { Changed, Unchanged, Invalid, SaveFailed };
+enum class ProxyUpdate { Changed, Unchanged, Unavailable, Invalid, SaveFailed };
+enum class DeleteResult { Deleted, AccountChanged, SaveFailed };
 
 struct AccountInfo {
     char username[17];
@@ -19,11 +35,17 @@ struct AccountInfo {
 void Init();
 void StartTasks();
 bool GetInfo(std::size_t account, AccountInfo* out);
+ServerConfig GetServer();
+std::vector<ServerConfig> GetServerHistory();
+ServerUpdate UpdateServer(std::string host, std::uint16_t port);
+std::optional<std::size_t> GetProxyAccount();
+ProxyUpdate UpdateProxyAccount(std::size_t account);
 
 bool Update(std::size_t account, const std::string& username,
             const std::string* password, bool enabled, bool auto_connect,
-            std::string* error);
+            std::string* error, const std::string* expected_server = nullptr);
 bool Connect(std::size_t account, std::string* error = nullptr);
 bool Disconnect(std::size_t account);
+DeleteResult Delete(std::size_t account, const std::string& expected_username);
 
 } // namespace account_manager
