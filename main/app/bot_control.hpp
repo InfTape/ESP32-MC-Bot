@@ -1,15 +1,18 @@
 #pragma once
+// bot_control.hpp ── 多连接线程安全运行时控制门面与 20 Hz 移动队列
 
 #include <cstddef>
 #include <cstdint>
 #include <string>
 
-#include "mc_protocol.hpp"
+#include "app/app_limits.hpp"
+#include "app/movement_physics.hpp"
+#include "protocol/mc_connection.hpp"
 
 namespace bot_control {
 
-inline constexpr std::size_t kMaxAccounts = 2;
-inline constexpr double kMaxWalkDistance = 32.0;
+inline constexpr std::size_t kMaxAccounts = app::kMaxAccounts;
+inline constexpr double kMaxWalkDistance = bot_physics::kMaxWalkDistance;
 
 enum class SendResult {
     Ok,

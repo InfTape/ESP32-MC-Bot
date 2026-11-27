@@ -1,7 +1,8 @@
-#include "bot_control.hpp"
+#include "app/bot_control.hpp"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -17,7 +18,7 @@ namespace {
 SemaphoreHandle_t s_mutex = nullptr;
 mc::MinecraftConnection* s_conn[kMaxAccounts] = {};
 QueueHandle_t s_action_queue[kMaxAccounts] = {};
-const char* volatile s_action_name[kMaxAccounts] = {"idle", "idle"};
+const char* volatile s_action_name[kMaxAccounts] = {};
 
 enum class ActionType { Jump, Walk };
 struct Action {
@@ -26,13 +27,6 @@ struct Action {
     double dz;
 };
 
-const double kJumpArc[] = {0.4200, 0.7532, 1.0013, 1.1661, 1.2492, 1.2522,
-                           1.1768, 1.0244, 0.7967, 0.4952, 0.1213, 0.0};
-constexpr double kWalkAcceleration = 0.09800000488758087;
-constexpr double kGroundInertia = 0.546000063419342;
-constexpr double kMovementCutoff = 0.003;
-constexpr std::uint8_t kInputForward = 1U << 0;
-constexpr std::uint8_t kInputJump = 1U << 4;
 const TickType_t kClientTickPeriod = pdMS_TO_TICKS(50);
 
 bool Valid(const std::size_t account)
@@ -66,26 +60,6 @@ bool TickUnderLock(const std::size_t account, const std::uint8_t input_flags,
     } catch (...) {
         return false;
     }
-}
-
-double CoastDistance(double speed)
-{
-    double distance = 0.0;
-    for (int i = 0; i < 32; ++i) {
-        if (std::abs(speed) < kMovementCutoff) break;
-        distance += speed;
-        speed *= kGroundInertia;
-    }
-    return distance;
-}
-
-bool ShouldPressForward(const double remaining, const double speed)
-{
-    const double stop_now = CoastDistance(speed);
-    const double accelerated_speed = speed + kWalkAcceleration;
-    const double press_once = accelerated_speed +
-                              CoastDistance(accelerated_speed * kGroundInertia);
-    return std::abs(remaining - press_once) < std::abs(remaining - stop_now);
 }
 
 void MovementTask(void* arg)
@@ -143,19 +117,16 @@ void MovementTask(void* arg)
                 continue;
             }
 
-            if (std::abs(walk_speed) < kMovementCutoff) walk_speed = 0.0;
-            const bool forward =
-                ShouldPressForward(walk_remaining, walk_speed);
-            if (forward) walk_speed += kWalkAcceleration;
-            const double step = walk_speed;
+            const auto step = bot_physics::StepWalkController(walk_remaining, walk_speed);
             tick_ok = TickUnderLock(
-                account, forward ? kInputForward : 0, step != 0.0,
-                walk_ux * step, 0.0, walk_uz * step, true, nullptr);
+                account, step.forward ? bot_physics::kInputForward : 0,
+                step.step != 0.0, walk_ux * step.step, 0.0,
+                walk_uz * step.step, true, nullptr);
             if (tick_ok) {
-                walk_remaining -= step;
-                walk_moved += step;
-                walk_speed *= kGroundInertia;
-                if (!forward && std::abs(walk_speed) < kMovementCutoff) {
+                walk_remaining = step.next_remaining;
+                walk_moved += step.step;
+                walk_speed = step.next_speed;
+                if (step.finished) {
                     ESP_LOGI(TAG,
                              "[account %u] walk done: requested %.3f, reached %.3f",
                              static_cast<unsigned>(account),
@@ -164,15 +135,13 @@ void MovementTask(void* arg)
                              walk_moved);
                     active = false;
                     s_action_name[account] = "idle";
-                    walk_speed = 0.0;
                 }
             }
         } else {
-            constexpr std::size_t kJumpTicks =
-                sizeof(kJumpArc) / sizeof(kJumpArc[0]);
-            const double height = kJumpArc[jump_tick];
+            constexpr std::size_t kJumpTicks = bot_physics::kJumpArc.size();
+            const double height = bot_physics::kJumpArc[jump_tick];
             const bool landed = jump_tick + 1 == kJumpTicks;
-            const std::uint8_t input = jump_tick == 0 ? kInputJump : 0;
+            const std::uint8_t input = jump_tick == 0 ? bot_physics::kInputJump : 0;
             tick_ok = TickUnderLock(account, input, true, 0.0,
                                     height - jump_previous_height, 0.0,
                                     landed, nullptr);
@@ -241,12 +210,15 @@ void Init()
 {
     s_mutex = xSemaphoreCreateMutex();
     configASSERT(s_mutex != nullptr);
-    static const char* kTaskNames[kMaxAccounts] = {"mc_move0", "mc_move1"};
     for (std::size_t i = 0; i < kMaxAccounts; ++i) {
+        s_action_name[i] = "idle";
         s_action_queue[i] = xQueueCreate(1, sizeof(Action));
         configASSERT(s_action_queue[i] != nullptr);
+        char task_name[16];
+        std::snprintf(task_name, sizeof(task_name), "mc_move%u",
+                      static_cast<unsigned>(i));
         const BaseType_t created = xTaskCreate(
-            MovementTask, kTaskNames[i], 4096,
+            MovementTask, task_name, 4096,
             reinterpret_cast<void*>(static_cast<std::uintptr_t>(i)),
             4, nullptr);
         configASSERT(created == pdPASS);
@@ -413,7 +385,7 @@ Status GetStatus(const std::size_t account)
     status.state = "offline";
     if (!Valid(account)) return status;
     Lock lock(s_mutex);
-    status.action = s_action_name[account];
+    status.action = s_action_name[account] ? s_action_name[account] : "idle";
     mc::MinecraftConnection* conn = s_conn[account];
     if (conn == nullptr) return status;
     status.connected = true;

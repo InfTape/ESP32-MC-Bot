@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "mc_proxy_transport.hpp"
+#include "proxy/mc_proxy_transport.hpp"
 
 namespace mc_proxy_transport {
 
@@ -126,7 +126,6 @@ private:
 
     Traffic SummarizeTraffic(std::int64_t ack_us, std::int64_t reply_us) const
     {
-        // Whole buckets keep all counters inside the requested interval.
         const auto begin = (ack_us + kSlotUs - 1) / kSlotUs;
         const auto end = reply_us / kSlotUs;
         if (end <= begin || end - begin >= static_cast<std::int64_t>(traffic_.size())) return {};
@@ -135,7 +134,7 @@ private:
         auto last_data_us = begin * kSlotUs;
         for (auto slot = begin; slot < end; ++slot) {
             const auto& bucket = traffic_[slot % traffic_.size()];
-            if (bucket.slot > slot) return {}; // The bucket was overwritten before this read.
+            if (bucket.slot > slot) return {};
             if (bucket.slot != slot) continue;
             result.tcp_rx_bytes += bucket.tcp_rx_bytes;
             result.chunks += bucket.chunks;
@@ -159,7 +158,7 @@ private:
 
     std::array<Ack, 128> acks_{};
     std::array<Gap, 32> gaps_{};
-    std::array<TrafficBucket, 256> traffic_{}; // Covers 6.4 s. Ping traces expire at 5 s.
+    std::array<TrafficBucket, 256> traffic_{};
     std::size_t next_ack_ = 0, ack_count_ = 0;
     std::size_t next_gap_ = 0, gap_count_ = 0;
     std::uint32_t last_ack_ = 0, gap_end_sequence_ = 0;

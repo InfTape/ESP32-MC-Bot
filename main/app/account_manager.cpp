@@ -1,4 +1,4 @@
-#include "account_manager.hpp"
+#include "app/account_manager.hpp"
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -8,21 +8,23 @@
 #include <charconv>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <mutex>
 #include <string>
 #include <utility>
 
-#include "bot_control.hpp"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "mc_protocol.hpp"
-#include "mc_proxy.hpp"
 #include "nvs.h"
 #include "sdkconfig.h"
+
+#include "app/bot_control.hpp"
+#include "protocol/mc_connection.hpp"
+#include "proxy/mc_proxy.hpp"
 
 static const char* TAG = "accounts";
 
@@ -69,12 +71,14 @@ bool ValidUsername(const std::string& username)
 bool NormalizeHost(std::string& host)
 {
     if (host.empty() || host.size() > kMaxHostLength) return false;
-    if (host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
+    if (host.front() == '[' && host.back() == ']')
+        host = host.substr(1, host.size() - 2);
     if (host.find(':') != std::string::npos) {
         in6_addr address{};
         char canonical[INET6_ADDRSTRLEN];
         if (inet_pton(AF_INET6, host.c_str(), &address) != 1 ||
-            !inet_ntop(AF_INET6, &address, canonical, sizeof(canonical))) return false;
+            !inet_ntop(AF_INET6, &address, canonical, sizeof(canonical)))
+            return false;
         host = canonical;
         return true;
     }
@@ -164,7 +168,8 @@ void RecordServer(const ServerConfig& server)
     if (s_server_history.size() > kServerHistoryLimit) s_server_history.pop_back();
     std::string stored;
     for (const auto& entry : s_server_history) stored += entry.Address() + '\n';
-    if (!StoreString(kServerHistoryKey, stored)) ESP_LOGW(TAG, "Could not save server history");
+    if (!StoreString(kServerHistoryKey, stored))
+        ESP_LOGW(TAG, "Could not save server history");
 }
 
 bool LoadPassword(nvs_handle_t nvs, std::size_t account, Slot& slot,
@@ -181,7 +186,6 @@ bool LoadPassword(nvs_handle_t nvs, std::size_t account, Slot& slot,
         }
         return false;
     }
-    // Older firmware stored the password for its single compile-time server.
     Key(key, 'p', account);
     if (!ReadString(nvs, key, slot.password, sizeof(slot.password))) return false;
     slot.password_server = default_server;
@@ -215,8 +219,8 @@ void Persist(const std::size_t account)
 }
 
 bool CopyConnectionSettings(const std::size_t account, std::string& username,
-                            std::string& password, ServerConfig& server, std::uint32_t& revision,
-                            bool& proxy)
+                            std::string& password, ServerConfig& server,
+                            std::uint32_t& revision, bool& proxy)
 {
     Lock lock;
     const Slot& slot = s_slots[account];
@@ -232,10 +236,8 @@ bool CopyConnectionSettings(const std::size_t account, std::string& username,
 
 void AccountTask(void* arg)
 {
-    const std::size_t account =
-        reinterpret_cast<std::uintptr_t>(arg);
-    ESP_LOGI(TAG, "account %u task started",
-             static_cast<unsigned>(account));
+    const std::size_t account = reinterpret_cast<std::uintptr_t>(arg);
+    ESP_LOGI(TAG, "account %u task started", static_cast<unsigned>(account));
 
     for (;;) {
         std::string username;
@@ -256,7 +258,9 @@ void AccountTask(void* arg)
             if (s_slots[account].revision.load() != revision) continue;
             ESP_LOGI(TAG, "account %u connecting as %s",
                      static_cast<unsigned>(account), username.c_str());
-            mc::MinecraftConnection conn(proxy, account);
+            mc::IUpstreamBridge* bridge =
+                proxy ? mc_proxy::BridgeForAccount(account) : nullptr;
+            mc::MinecraftConnection conn(bridge, account);
             conn.Connect(server.host, server.port, username, password);
             bot_control::ConnRegistration registration(account, &conn);
             if (s_slots[account].revision.load() != revision) continue;
@@ -307,7 +311,6 @@ void Init()
         const bool exists =
             ReadString(nvs, key, s_slots[i].username,
                        sizeof(s_slots[i].username));
-        // An explicitly empty username is a deleted slot, including the boot default.
         if (exists && s_slots[i].username[0] == '\0') continue;
         if (LoadPassword(nvs, i, s_slots[i], default_server)) changed = true;
         std::uint8_t value = 0;
@@ -341,10 +344,12 @@ void Init()
 
 void StartTasks()
 {
-    static const char* kNames[kMaxAccounts] = {"mc_acct0", "mc_acct1"};
     for (std::size_t i = 0; i < kMaxAccounts; ++i) {
+        char task_name[16];
+        std::snprintf(task_name, sizeof(task_name), "mc_acct%u",
+                      static_cast<unsigned>(i));
         const BaseType_t created = xTaskCreate(
-            AccountTask, kNames[i], 16384,
+            AccountTask, task_name, 16384,
             reinterpret_cast<void*>(static_cast<std::uintptr_t>(i)),
             5, nullptr);
         configASSERT(created == pdPASS);
@@ -362,7 +367,8 @@ bool GetInfo(const std::size_t account, AccountInfo* out)
     out->enabled = slot.enabled;
     out->auto_connect = slot.auto_connect;
     out->desired_online = slot.desired_online;
-    out->password_set = slot.password[0] != '\0' && slot.password_server == s_server.Address();
+    out->password_set =
+        slot.password[0] != '\0' && slot.password_server == s_server.Address();
     return true;
 }
 
@@ -411,7 +417,8 @@ ProxyUpdate UpdateProxyAccount(const std::size_t account)
         return ProxyUpdate::Invalid;
     const auto previous = mc_proxy::DefaultAccount();
     if (previous == account) return ProxyUpdate::Unchanged;
-    if (!StoreString(kProxyAccountKey, std::to_string(account))) return ProxyUpdate::SaveFailed;
+    if (!StoreString(kProxyAccountKey, std::to_string(account)))
+        return ProxyUpdate::SaveFailed;
     mc_proxy::SetDefaultAccount(account);
     ++s_slots[previous].revision;
     ++s_slots[account].revision;
@@ -426,7 +433,8 @@ ProxyUpdate UpdateProxyAccount(const std::size_t account)
 
 bool Update(const std::size_t account, const std::string& username,
             const std::string* password, const bool enabled,
-            const bool auto_connect, std::string* error, const std::string* expected_server)
+            const bool auto_connect, std::string* error,
+            const std::string* expected_server)
 {
     if (account >= kMaxAccounts) {
         if (error) *error = "invalid account";
@@ -453,11 +461,12 @@ bool Update(const std::size_t account, const std::string& username,
             if (error) *error = "server changed, refresh before saving the password";
             return false;
         }
-        const std::size_t other = account == 0 ? 1 : 0;
-        if (enabled && s_slots[other].enabled &&
-            username == s_slots[other].username) {
-            if (error) *error = "duplicate username";
-            return false;
+        for (std::size_t other = 0; other < kMaxAccounts; ++other) {
+            if (other != account && enabled && s_slots[other].enabled &&
+                username == s_slots[other].username) {
+                if (error) *error = "duplicate username";
+                return false;
+            }
         }
         Slot& slot = s_slots[account];
         const bool username_changed = username != slot.username;
@@ -526,7 +535,6 @@ DeleteResult Delete(const std::size_t account, const std::string& expected_usern
     Key(key, 'u', account);
     if (!StoreString(key, "")) return DeleteResult::SaveFailed;
 
-    // The tombstone is authoritative even if cleanup of obsolete keys fails.
     nvs_handle_t nvs;
     if (nvs_open("mc_accounts", NVS_READWRITE, &nvs) == ESP_OK) {
         for (const char prefix : {'c', 'p', 'e', 'a'}) {
@@ -535,7 +543,8 @@ DeleteResult Delete(const std::size_t account, const std::string& expected_usern
             if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND)
                 ESP_LOGW(TAG, "Could not erase an obsolete account setting");
         }
-        if (nvs_commit(nvs) != ESP_OK) ESP_LOGW(TAG, "Could not commit account cleanup");
+        if (nvs_commit(nvs) != ESP_OK)
+            ESP_LOGW(TAG, "Could not commit account cleanup");
         nvs_close(nvs);
     }
 

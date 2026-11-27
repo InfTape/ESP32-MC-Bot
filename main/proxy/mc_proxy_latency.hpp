@@ -3,7 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "mc_proxy_transport.hpp"
+#include "proxy/mc_proxy_transport.hpp"
 
 namespace mc_proxy_latency {
 

@@ -9,15 +9,16 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BOT_CONTROL = (ROOT / "main" / "bot_control.cpp").read_text(encoding="utf-8")
-MC_PROTOCOL = (ROOT / "main" / "mc_protocol.cpp").read_text(encoding="utf-8")
-MC_PROTOCOL_HEADER = (ROOT / "main" / "mc_protocol.hpp").read_text(encoding="utf-8")
+MOVEMENT_PHYSICS = (ROOT / "main" / "app" / "movement_physics.hpp").read_text(encoding="utf-8")
+BOT_CONTROL = (ROOT / "main" / "app" / "bot_control.cpp").read_text(encoding="utf-8")
+MC_CONNECTION = (ROOT / "main" / "protocol" / "mc_connection.cpp").read_text(encoding="utf-8")
+PROTOCOL_IDS = (ROOT / "main" / "protocol" / "protocol_ids.hpp").read_text(encoding="utf-8")
 
 
 def cpp_double(name: str) -> float:
     match = re.search(
         rf"constexpr\s+double\s+{re.escape(name)}\s*=\s*([0-9.eE+-]+)\s*;",
-        BOT_CONTROL,
+        MOVEMENT_PHYSICS,
     )
     if match is None:
         raise AssertionError(f"could not find constexpr double {name}")
@@ -92,13 +93,13 @@ class FlatMovementTest(unittest.TestCase):
                 self.assertLess(ticks, 200)
 
     def test_protocol_774_tick_packets_and_order(self) -> None:
-        self.assertRegex(MC_PROTOCOL_HEADER, r"kProtocolVersion\s*=\s*774\s*;")
-        self.assertRegex(MC_PROTOCOL, r"ClientTickEnd\s*=\s*12\s*;")
-        self.assertRegex(MC_PROTOCOL, r"PlayerInput\s*=\s*42\s*;")
+        self.assertRegex(PROTOCOL_IDS, r"kProtocolVersion\s*=\s*774\s*;")
+        self.assertRegex(PROTOCOL_IDS, r"ClientTickEnd\s*=\s*12\s*;")
+        self.assertRegex(PROTOCOL_IDS, r"PlayerInput\s*=\s*42\s*;")
 
-        body = MC_PROTOCOL[
-            MC_PROTOCOL.index("void MinecraftConnection::SendMovementTick") :
-            MC_PROTOCOL.index("void MinecraftConnection::StepMove")
+        body = MC_CONNECTION[
+            MC_CONNECTION.index("void MinecraftConnection::SendMovementTick") :
+            MC_CONNECTION.index("void MinecraftConnection::StepMove")
         ]
         self.assertLess(body.index("PlayServerbound::PlayerInput"), body.index("StepMove("))
         self.assertLess(body.index("StepMove("), body.index("PlayServerbound::ClientTickEnd"))

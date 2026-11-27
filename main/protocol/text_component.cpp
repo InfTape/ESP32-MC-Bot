@@ -1,6 +1,6 @@
-#include "text_component.hpp"
+// text_component.cpp ── Network NBT 文本组件提取器实现
 
-#include <cstdint>
+#include "protocol/text_component.hpp"
 
 namespace mc {
 namespace {
@@ -11,7 +11,7 @@ constexpr std::size_t kMaxTextBytes = 160;
 
 class NbtTextReader {
 public:
-    NbtTextReader(const Bytes& data, const std::size_t offset)
+    NbtTextReader(std::span<const std::uint8_t> data, const std::size_t offset)
         : data_(data), pos_(offset) {}
 
     bool Read(std::string* out)
@@ -91,7 +91,6 @@ private:
         if (out_->size() >= kMaxTextBytes) return;
         for (const unsigned char byte : value) {
             if (out_->size() >= kMaxTextBytes) break;
-            // JSON/API 和网页只需要可显示文本；丢弃 NUL、换行等控制字符。
             if (byte >= 0x20U && byte != 0x7FU)
                 out_->push_back(static_cast<char>(byte));
         }
@@ -163,14 +162,14 @@ private:
         }
     }
 
-    const Bytes& data_;
-    std::size_t pos_;
-    std::string* out_ = nullptr;
+    std::span<const std::uint8_t> data_;
+    std::size_t                   pos_;
+    std::string*                  out_ = nullptr;
 };
 
 } // namespace
 
-bool ParseTextComponent(const Bytes& data, const std::size_t offset,
+bool ParseTextComponent(std::span<const std::uint8_t> data, const std::size_t offset,
                         std::string* text)
 {
     if (offset > data.size()) return false;

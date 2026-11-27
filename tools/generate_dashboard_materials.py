@@ -14,7 +14,7 @@ from PIL import Image, ImageChops, ImageStat
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MAIN = ROOT / "main"
+GENERATED = ROOT / "main" / "generated"
 ASSETS = "assets/minecraft/"
 TILE = 16
 COLUMNS = 32
@@ -190,9 +190,9 @@ def main():
     parser.add_argument("--folia", type=Path, help="Folia checkout for map-color fallbacks")
     args = parser.parse_args()
 
-    block_map = (MAIN / "block_map.js").read_text(encoding="utf-8")
+    block_map = (GENERATED / "block_map.js").read_text(encoding="utf-8")
     blocks = [name for _, name in json.loads(block_map.split("const BLOCK_MAP=")[1].rstrip().removesuffix(";"))]
-    items = re.findall(r'"([^"]+)"', (MAIN / "item_names.inc").read_text(encoding="utf-8"))
+    items = re.findall(r'"([^"]+)"', (GENERATED / "item_names.inc").read_text(encoding="utf-8"))
     map_colors = load_map_colors(args.folia) if args.folia else {}
     with ZipFile(args.client_jar) as jar:
         version = json.loads(jar.read("version.json"))
@@ -216,7 +216,8 @@ def main():
             "items": item_tiles,
         }
     script = "const DASHBOARD_MATERIALS=" + json.dumps(payload, separators=(",", ":")) + ";\n"
-    output = MAIN / "dashboard_materials.local.js.gz"
+    GENERATED.mkdir(parents=True, exist_ok=True)
+    output = GENERATED / "dashboard_materials.local.js.gz"
     output.write_bytes(gzip.compress(script.encode("utf-8"), mtime=0))
     print(f"{len(block_tiles)} blocks, {len(item_tiles)} item icons, {len(atlas.images)} tiles, "
           f"{output.stat().st_size / 1024:.0f} KiB")

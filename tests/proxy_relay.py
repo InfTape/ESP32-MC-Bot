@@ -296,8 +296,10 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         binary = pathlib.Path(directory) / "proxy_fixture"
         sources = [root / "main" / name for name in (
-            "mc_proxy.cpp", "mc_proxy_latency.cpp", "mc_proxy_transport.cpp",
-            "mc_protocol.cpp", "slot_reader.cpp", "text_component.cpp"
+            "proxy/mc_proxy.cpp", "proxy/mc_proxy_latency.cpp", "proxy/mc_proxy_transport.cpp",
+            "protocol/mc_wire.cpp", "protocol/tcp_socket.cpp", "protocol/chunk_palette.cpp",
+            "protocol/entity_tracker.cpp", "protocol/mc_connection.cpp",
+            "protocol/slot_reader.cpp", "protocol/text_component.cpp",
         )]
         subprocess.run([
             "g++", "-std=c++20", "-O2", "-pthread", "-Wall", "-Wextra",

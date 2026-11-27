@@ -1,4 +1,4 @@
-#include "mc_proxy_transport.hpp"
+#include "proxy/mc_proxy_transport.hpp"
 #include "sdkconfig.h"
 
 #if CONFIG_MC_PROXY_ENABLE && defined(ESP_PLATFORM)
@@ -13,8 +13,8 @@ extern "C" {
 #include "lwip/priv/tcp_priv.h"
 #include "lwip/tcpip.h"
 
-#include "mc_proxy_lwip_hook.h"
-#include "mc_proxy_tcp_timing.hpp"
+#include "proxy/mc_proxy_lwip_hook.h"
+#include "proxy/mc_proxy_tcp_timing.hpp"
 
 namespace {
 
@@ -65,8 +65,6 @@ extern "C" void mc_proxy_observe_tcp_input(const tcp_pcb* pcb, const tcp_hdr* he
     if (!(flags & TCP_ACK) || flags & (TCP_RST | TCP_SYN)) return;
     const auto now_us = esp_timer_get_time();
     portENTER_CRITICAL(&lock);
-    // This hook runs before lwIP processes the current segment. rcv_nxt
-    // already reflects the previous segment, whose arrival time is saved.
     timing.ObserveProgress(pcb->rcv_nxt);
     timing.ObserveAck(header->ackno, pcb->snd_nxt, now_us);
     if (payload->tot_len)
@@ -102,8 +100,6 @@ Timing Read(std::uint32_t ping_end, std::int64_t sent_us, std::int64_t reply_us)
     portENTER_CRITICAL(&lock);
     const bool refresh = available && timing.HasOpenGap();
     portEXIT_CRITICAL(&lock);
-    // The final missing segment may carry the Pong. Check its progress even
-    // if no later packet has arrived to run the input hook again.
     const bool gap_available = !refresh || tcpip_callback_wait(RefreshProgress, nullptr) == ERR_OK;
 
     portENTER_CRITICAL(&lock);

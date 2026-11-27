@@ -1,18 +1,19 @@
 #include <exception>
 #include <string>
 
-#include "account_manager.hpp"
-#include "bot_control.hpp"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "http_server.hpp"
-#include "log_buffer.hpp"
-#include "mc_proxy.hpp"
-#include "network_init.hpp"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
+
+#include "app/account_manager.hpp"
+#include "app/bot_control.hpp"
+#include "app/network_init.hpp"
+#include "proxy/mc_proxy.hpp"
+#include "web/http_server.hpp"
+#include "web/log_buffer.hpp"
 
 static const char* TAG = "main";
 static volatile bool g_running = true;
@@ -39,7 +40,8 @@ static void monitor_task(void*)
 extern "C" void app_main(void)
 {
     ESP_LOGI(TAG, "=== Minecraft AFK ESP32-S3 ===");
-    ESP_LOGI(TAG, "Protocol version: 774 (Java 1.21.11)");
+    ESP_LOGI(TAG, "Protocol version: %d (Java 1.21.11)",
+             static_cast<int>(mc::kProtocolVersion));
     ESP_LOGI(TAG, "Account slots: %u",
              static_cast<unsigned>(account_manager::kMaxAccounts));
 #if CONFIG_MC_USE_WIFI

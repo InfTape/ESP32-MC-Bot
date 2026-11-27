@@ -1,4 +1,6 @@
-#include "mc_proxy.hpp"
+// mc_proxy.cpp ── 局域网原版客户端接管代理、PSRAM 世界状态重放与 IUpstreamBridge 实现
+
+#include "proxy/mc_proxy.hpp"
 
 #if CONFIG_MC_PROXY_ENABLE
 
@@ -18,6 +20,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -27,10 +30,14 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "mc_proxy_latency.hpp"
-#include "mc_proxy_transport.hpp"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+
+#include "protocol/chunk_palette.hpp"
+#include "protocol/mc_wire.hpp"
+#include "protocol/protocol_ids.hpp"
+#include "proxy/mc_proxy_latency.hpp"
+#include "proxy/mc_proxy_transport.hpp"
 
 namespace mc_proxy {
 namespace {
@@ -43,6 +50,21 @@ using mc::AppendVarInt;
 using mc::Bytes;
 using mc::ReadInt32;
 using mc::ReadVarInt;
+using mc::UpstreamObservedFrame;
+using mc::UpstreamPendingReply;
+using mc::UpstreamPosition;
+using mc::UpstreamReplyKind;
+using mc::UpstreamStage;
+
+namespace HandshakeSb = mc::PacketId::HandshakeServerbound;
+namespace StatusSb    = mc::PacketId::StatusServerbound;
+namespace StatusCb    = mc::PacketId::StatusClientbound;
+namespace LoginCb     = mc::PacketId::LoginClientbound;
+namespace LoginSb     = mc::PacketId::LoginServerbound;
+namespace ConfigCb    = mc::PacketId::ConfigurationClientbound;
+namespace ConfigSb    = mc::PacketId::ConfigurationServerbound;
+namespace PlayCb      = mc::PacketId::PlayClientbound;
+namespace PlaySb      = mc::PacketId::PlayServerbound;
 
 constexpr char kTag[] = "mc_proxy";
 constexpr std::size_t kConfigBytes = 384 * 1024;
@@ -57,25 +79,6 @@ constexpr std::size_t kChunkCount = 625;
 constexpr int32_t kReplayRadius = 12;
 constexpr int32_t kClientChunkRadius = 16;
 constexpr int64_t kSecond = 1000000;
-
-// Protocol 774 clientbound packet IDs used by the replay.
-constexpr int kLoginSuccess = 2;
-constexpr int kSetCompression = 3;
-constexpr int kConfigFinish = 3;
-constexpr int kJoinGame = 48;
-constexpr int kPosition = 70;
-constexpr int kPing = 59;
-constexpr int kPingResult = 60;
-constexpr int kRespawn = 80;
-constexpr int kChunk = 44;
-constexpr int kForgetChunk = 37;
-constexpr int kChunkBatchStart = 12;
-constexpr int kChunkBatchFinish = 11;
-constexpr int kGameEvent = 38;
-constexpr int kChunkCenter = 92;
-constexpr int kChunkRadius = 93;
-constexpr int kStartConfiguration = 116;
-constexpr int kTransfer = 127;
 
 struct FrameData {
     explicit FrameData(const std::size_t length, const bool is_bundle_delimiter = false)
@@ -128,7 +131,6 @@ Bytes WireBody(int id, const Bytes& payload, int compression)
     return body;
 }
 
-// Inspect only the ID and coordinates. Large chunk payloads stay compressed.
 struct Header {
     int id;
     Bytes payload_prefix;
@@ -193,7 +195,7 @@ Header Peek(const Bytes& body, const int compression)
     }
     offset = 0;
     const int id = ReadVarInt(prefix, offset);
-    prefix.erase(prefix.begin(), prefix.begin() + offset);
+    prefix.erase(prefix.begin(), prefix.begin() + static_cast<std::ptrdiff_t>(offset));
     return {id, std::move(prefix)};
 }
 
@@ -271,8 +273,8 @@ struct Session {
     BufferedFrames priority_output;
     BufferedFrames output;
     BufferedFrames input;
-    std::deque<PendingReply> pending_replies;
-    std::deque<PendingReply> orphaned_replies;
+    std::deque<UpstreamPendingReply> pending_replies;
+    std::deque<UpstreamPendingReply> orphaned_replies;
 
     void DropClient(bool keep_replies = true)
     {
@@ -323,10 +325,14 @@ struct Session {
 
     const char* ReplayUnavailable() const
     {
-        if (!current_binding || !bot_connected || !login) return "Waiting for the upstream account to log in";
-        if (!replay_valid) return "The upstream replay is unavailable until the account reconnects";
-        if (!config_finished || !join) return "Waiting for the upstream account to enter the world";
-        if (!has_position) return "Waiting for the upstream player position";
+        if (!current_binding || !bot_connected || !login)
+            return "Waiting for the upstream account to log in";
+        if (!replay_valid)
+            return "The upstream replay is unavailable until the account reconnects";
+        if (!config_finished || !join)
+            return "Waiting for the upstream account to enter the world";
+        if (!has_position)
+            return "Waiting for the upstream player position";
         if (std::none_of(chunks.begin(), chunks.end(), [&](const Chunk& chunk) {
                 return chunk.x == center_x && chunk.z == center_z;
             }))
@@ -367,7 +373,6 @@ struct Session {
             const auto victim = std::max_element(chunks.begin(), chunks.end(), [&](const Chunk& a, const Chunk& b) {
                 return ChunkDistance(a.x, a.z) < ChunkDistance(b.x, b.z);
             });
-            // Distant arrivals must never evict the chunk under the player.
             if (distance > ChunkDistance(victim->x, victim->z)) return;
             world_bytes -= victim->frame->size + victim->update_bytes;
             chunks.erase(victim);
@@ -404,9 +409,10 @@ struct Session {
         if (frame->size > kStateBytes) return;
         auto it = play_state.begin();
         while (it != play_state.end()) {
-            // A window-zero full update supersedes its older slot deltas.
             if ((it->packet_id == id && it->key == key) ||
-                (id == 18 && (it->packet_id == 20 || it->packet_id == 106))) {
+                (id == PlayCb::ContainerSetContent &&
+                 (it->packet_id == PlayCb::ContainerSetSlot ||
+                  it->packet_id == PlayCb::SetPlayerInventory))) {
                 state_bytes -= it->frame->size;
                 it = play_state.erase(it);
             } else {
@@ -427,7 +433,10 @@ std::atomic_bool s_listening{false};
 
 bool ConfigPacket(int id)
 {
-    return id == 1 || id == 7 || id == 12 || id == 13;
+    return id == ConfigCb::CustomPayload ||
+           id == ConfigCb::RegistryData ||
+           id == ConfigCb::UpdateEnabledFeatures ||
+           id == ConfigCb::UpdateTags;
 }
 
 int32_t SignedBits(uint64_t value, unsigned bits)
@@ -445,15 +454,18 @@ int32_t BlockToChunk(int32_t value)
 
 bool ChunkUpdatePosition(const Header& header, int32_t& x, int32_t& z)
 {
-    if (header.id == 47 /* Light Update */) {
+    if (header.id == PlayCb::LightUpdate) {
         std::size_t offset = 0;
         x = ReadVarInt(header.payload_prefix, offset);
         z = ReadVarInt(header.payload_prefix, offset);
         return true;
     }
-    if (header.id != 6 && header.id != 8 && header.id != 82) return false;
+    if (header.id != PlayCb::BlockEntityData &&
+        header.id != PlayCb::BlockUpdate &&
+        header.id != PlayCb::SectionBlocksUpdate)
+        return false;
     const auto packed = static_cast<uint64_t>(mc::ReadInt64(header.payload_prefix, 0));
-    if (header.id == 82 /* Section Blocks Update */) {
+    if (header.id == PlayCb::SectionBlocksUpdate) {
         x = SignedBits(packed >> 42, 22);
         z = SignedBits(packed >> 20, 22);
     } else {
@@ -468,24 +480,337 @@ int ReplayKey(const Header& header)
     const Bytes& prefix = header.payload_prefix;
     std::size_t offset = 0;
     switch (header.id) {
-    case 18: // Player inventory, window zero only.
+    case PlayCb::ContainerSetContent:
         return ReadVarInt(prefix, offset) == 0 ? 0 : -1;
-    case 20: // Player inventory slot update.
+    case PlayCb::ContainerSetSlot:
         if (ReadVarInt(prefix, offset) != 0) return -1;
         (void)ReadVarInt(prefix, offset);
         return mc::ReadInt16(prefix, offset);
-    case 106:
+    case PlayCb::SetPlayerInventory:
         return ReadVarInt(prefix, offset);
-    case kGameEvent:
-        // Store gamemode changes. The initial chunk-loading event is generated locally.
+    case PlayCb::GameEvent:
         return !prefix.empty() && prefix.front() == 3 ? 0 : -1;
-    case 10: case 16: case 42: case 62: case 93: case 95: case 101:
-    case 102: case 103: case 109: case 111: case 110: case 112: case 113: case 120:
+    case PlayCb::ChangeDifficulty:
+    case PlayCb::Commands:
+    case PlayCb::InitializeBorder:
+    case PlayCb::PlayerAbilities:
+    case PlayCb::SetChunkCacheRadius:
+    case PlayCb::SetDefaultSpawnPosition:
+    case PlayCb::SetExperience:
+    case PlayCb::SetHealth:
+    case PlayCb::SetHeldSlot:
+    case PlayCb::SetSimulationDistance:
+    case PlayCb::SetTitleSubtitle:
+    case PlayCb::SetTime:
+    case PlayCb::SetTitleText:
+    case PlayCb::SetTitleAnimation:
+    case PlayCb::TabList:
         return 0;
     default:
         return -1;
     }
 }
+
+void FrameDroppedImpl()
+{
+    std::lock_guard lock(s.mutex);
+    s.DropClient();
+    s.replay_valid = false;
+}
+
+UpstreamObservedFrame ObserveFrameImpl(UpstreamStage stage, int32_t compression,
+                                       const Bytes& frame, int64_t arrived_us)
+{
+    UpstreamObservedFrame observed{};
+    try {
+        const Header header = Peek(frame, compression);
+        const int id = header.id;
+        observed.packet_id = id;
+        if (stage == UpstreamStage::Play && id == PlayCb::LevelChunkWithLight &&
+            header.payload_prefix.size() >= 8) {
+            observed.chunk_x = ReadInt32(header.payload_prefix, 0);
+            observed.chunk_z = ReadInt32(header.payload_prefix, 4);
+            observed.has_chunk_coords = true;
+        }
+        if (stage == UpstreamStage::Play && id == PlayCb::LevelChunkWithLight)
+            mc_proxy_transport::RecordChunk(static_cast<std::uint32_t>(frame.size()), arrived_us);
+        if (stage == UpstreamStage::Play && id == PlayCb::PongResponse &&
+            header.payload_prefix.size() == 8)
+            mc_proxy_latency::Received(mc::ReadInt64(header.payload_prefix, 0), arrived_us);
+
+        std::lock_guard lock(s.mutex);
+        if (!s.current_binding) return observed;
+        s.compression = compression;
+        if (stage == UpstreamStage::Login) {
+            if (id == LoginCb::LoginFinished && frame.size() <= kBootstrapPacketBytes)
+                s.login = SaveFrame(frame, true);
+            return observed;
+        }
+        if (stage == UpstreamStage::Configuration) {
+            if (id == ConfigCb::Finish) {
+                s.config_finished = true;
+            } else if (s.replay_valid && ConfigPacket(id)) {
+                if (frame.size() + 5 > kConfigBytes - s.config_bytes ||
+                    s.configuration.size() >= 128) {
+                    s.replay_valid = false;
+                    s.configuration.clear();
+                    ESP_LOGW(kTag, "Upstream configuration exceeded proxy replay budget");
+                } else {
+                    Frame saved = SaveFrame(frame, true);
+                    s.config_bytes += saved->size;
+                    s.configuration.push_back(std::move(saved));
+                }
+            }
+            return observed;
+        }
+
+        if (id == PlayCb::StartConfiguration || id == PlayCb::Transfer) {
+            s.DropClient(false);
+            s.ClearConfig();
+            s.replay_valid = id == PlayCb::StartConfiguration;
+            return observed;
+        }
+        if (id == PlayCb::BundleDelimiter) s.in_bundle = !s.in_bundle;
+
+        if (id == PlayCb::Login) {
+            if (s.phase != ClientPhase::None) s.DropClient(false);
+            s.ClearPlay();
+            if (frame.size() <= kBootstrapPacketBytes) s.join = SaveFrame(frame, true);
+        } else if (id == PlayCb::Respawn) {
+            if (frame.size() <= kBootstrapPacketBytes) {
+                s.respawn = SaveFrame(frame, true);
+            } else {
+                s.replay_valid = false;
+            }
+            s.ClearChunks();
+            s.has_position = false;
+        } else if (id == PlayCb::ForgetLevelChunk) {
+            s.ForgetChunk(ReadInt32(header.payload_prefix, 4), ReadInt32(header.payload_prefix, 0));
+        }
+
+        const int key = ReplayKey(header);
+        const bool cache_chunk = id == PlayCb::LevelChunkWithLight && frame.size() + 5 <= kWorldBytes;
+        if (id == PlayCb::LevelChunkWithLight && !cache_chunk)
+            s.ForgetChunk(ReadInt32(header.payload_prefix, 0), ReadInt32(header.payload_prefix, 4));
+        const bool cache_state = key >= 0 && frame.size() + 5 <= kStateBytes;
+        int32_t x = 0, z = 0;
+        if (ChunkUpdatePosition(header, x, z)) s.SaveChunkUpdate(x, z, frame);
+        const bool is_live = s.phase == ClientPhase::Play &&
+                             id != PlayCb::CookieRequest &&
+                             id != PlayCb::StoreCookie;
+        if (is_live && frame.size() + 5 > kRelayBytes) {
+            ESP_LOGW(kTag, "Client detached because a frame exceeded the relay budget");
+            s.DropClient();
+        }
+        const bool needs_reply = id == PlayCb::Ping || id == PlayCb::PlayerPosition;
+        if (needs_reply && s.phase == ClientPhase::Play && s.pending_replies.size() >= 192) {
+            ESP_LOGW(kTag, "Minecraft client has too many unanswered server packets");
+            s.DropClient();
+        }
+        if (!cache_chunk && !cache_state && (!is_live || s.phase != ClientPhase::Play))
+            return observed;
+
+        Frame saved = SaveFrame(frame, true, id == PlayCb::BundleDelimiter);
+        if (cache_chunk) {
+            s.SaveChunk(ReadInt32(header.payload_prefix, 0),
+                        ReadInt32(header.payload_prefix, 4), saved);
+        } else if (cache_state) {
+            s.SavePlayState(id, key, saved);
+        }
+        if (s.phase == ClientPhase::Play && is_live) {
+            const bool urgent = id == PlayCb::PongResponse && !s.in_bundle;
+            const bool pushed = urgent
+                ? (saved->size <= kRelayBytes - s.output.bytes &&
+                   s.priority_output.Push(saved, kRelayBytes - s.output.bytes, 64))
+                : (saved->size <= kRelayBytes - s.priority_output.bytes &&
+                   s.output.Push(saved, kRelayBytes - s.priority_output.bytes, 2048));
+            if (!pushed) {
+                ESP_LOGW(kTag, "Slow Minecraft client exceeded relay queue");
+                s.DropClient();
+            } else if (needs_reply) {
+                std::size_t offset = 0;
+                s.pending_replies.push_back(id == PlayCb::Ping
+                    ? UpstreamPendingReply{UpstreamReplyKind::Pong,
+                                           ReadInt32(header.payload_prefix, 0)}
+                    : UpstreamPendingReply{UpstreamReplyKind::Teleport,
+                                           ReadVarInt(header.payload_prefix, offset)});
+                observed.proxy_reply = true;
+                return observed;
+            }
+        }
+    } catch (const std::exception& error) {
+        ESP_LOGW(kTag, "Packet replay invalidated: %s", error.what());
+        FrameDroppedImpl();
+    }
+    return observed;
+}
+
+void BeginPlayImpl(const UpstreamPosition& position)
+{
+    std::lock_guard lock(s.mutex);
+    if (s.phase != ClientPhase::Replay || s.in_bundle) return;
+    if (s.ReplayUnavailable() || !std::isfinite(position.y) ||
+        !std::isfinite(position.yaw) || !std::isfinite(position.pitch)) {
+        s.DropClient();
+        return;
+    }
+    const int32_t cx = s.center_x;
+    const int32_t cz = s.center_z;
+    try {
+        const int compression = s.compression;
+        auto append = [&](int id, const Bytes& payload = {}) {
+            s.replay.push_back(SaveFrame(WireBody(id, payload, compression), true));
+        };
+        s.replay.push_back(s.join);
+        if (s.respawn) s.replay.push_back(s.respawn);
+        for (const auto& entry : s.play_state) s.replay.push_back(entry.frame);
+        Bytes radius;
+        AppendVarInt(radius, kClientChunkRadius);
+        append(PlayCb::SetChunkCacheRadius, radius);
+        Bytes center;
+        AppendVarInt(center, cx);
+        AppendVarInt(center, cz);
+        append(PlayCb::SetChunkCacheCenter, center);
+        Bytes spawn;
+        AppendVarInt(spawn, 0); // Synthetic teleport ID, acknowledged locally.
+        AppendDouble(spawn, position.x);
+        AppendDouble(spawn, position.y);
+        AppendDouble(spawn, position.z);
+        for (int axis = 0; axis < 3; ++axis) AppendDouble(spawn, 0.0);
+        AppendFloat(spawn, position.yaw);
+        AppendFloat(spawn, position.pitch);
+        AppendInt32(spawn, 0); // Absolute axes.
+        append(PlayCb::PlayerPosition, spawn);
+        Bytes loading{13}; // Begin waiting for level chunks.
+        AppendFloat(loading, 0.0F);
+        append(PlayCb::GameEvent, loading);
+        append(PlayCb::ChunkBatchStart);
+        auto dist = [&](const Chunk& chunk) {
+            return std::max(std::llabs(static_cast<int64_t>(chunk.x) - cx),
+                            std::llabs(static_cast<int64_t>(chunk.z) - cz));
+        };
+        std::vector<const Chunk*> ordered;
+        ordered.reserve(s.chunks.size());
+        for (const auto& chunk : s.chunks) {
+            if (dist(chunk) <= kReplayRadius)
+                ordered.push_back(&chunk);
+        }
+        std::stable_sort(ordered.begin(), ordered.end(), [&](const Chunk* a, const Chunk* b) {
+            return dist(*a) < dist(*b);
+        });
+        for (const Chunk* chunk : ordered)
+            s.replay.push_back(chunk->frame);
+        const int32_t count = static_cast<int32_t>(ordered.size());
+        Bytes batch;
+        AppendVarInt(batch, count);
+        append(PlayCb::ChunkBatchFinished, batch);
+        for (const Chunk* chunk : ordered)
+            s.replay.insert(s.replay.end(), chunk->updates.begin(), chunk->updates.end());
+        s.phase = ClientPhase::Play;
+        s.controls.store(true);
+        ESP_LOGI(kTag, "Replaying %" PRId32 " chunks to Minecraft client", count);
+    } catch (const std::exception& error) {
+        ESP_LOGW(kTag, "Unable to replay Minecraft state: %s", error.what());
+        s.DropClient();
+    }
+}
+
+class ProxyUpstreamBridge final : public mc::IUpstreamBridge {
+public:
+    void OnSessionStart(std::size_t account) override { UpstreamStarted(account); }
+    void OnSessionEnd() override { UpstreamEnded(); }
+
+    bool TrackSocket(int fd, std::uint32_t& initial_send_seq,
+                     void (**on_before_close)()) override
+    {
+        if (!mc_proxy_transport::Track(fd, initial_send_seq)) return false;
+        if (on_before_close != nullptr) *on_before_close = &mc_proxy_transport::Untrack;
+        return true;
+    }
+
+    UpstreamObservedFrame ObserveFrame(UpstreamStage stage, std::int32_t compression,
+                                       const Bytes& frame, std::int64_t arrived_us) override
+    {
+        return ObserveFrameImpl(stage, compression, frame, arrived_us);
+    }
+
+    void OnFrameDropped() override { FrameDroppedImpl(); }
+    void TrackPosition(double x, double z) override { mc_proxy::TrackPosition(x, z); }
+
+    bool PlayerControls() const override { return s.controls.load(); }
+    bool ClientActive() const override { return s.active.load(); }
+
+    float DesiredChunksPerTick() const override
+    {
+        std::lock_guard lock(s.mutex);
+        if (s.output.bytes >= 256 * 1024) return 0.5F;
+        if (s.output.bytes >= 96 * 1024) return 2.0F;
+        return 25.0F;
+    }
+
+    bool ReplayRequested() const override
+    {
+        std::lock_guard lock(s.mutex);
+        return s.phase == ClientPhase::Replay && !s.in_bundle;
+    }
+
+    void BeginPlay(const UpstreamPosition& position) override
+    {
+        BeginPlayImpl(position);
+    }
+
+    bool NextClientPacket(Bytes& packet) override
+    {
+        std::lock_guard lock(s.mutex);
+        Frame frame = s.input.Pop();
+        if (!frame) return false;
+        try {
+            packet.assign(frame->data, frame->data + frame->size);
+        } catch (const std::bad_alloc&) {
+            s.DropClient();
+            return false;
+        }
+        return true;
+    }
+
+    bool AcceptClientReply(UpstreamReplyKind kind, std::int32_t id) override
+    {
+        std::lock_guard lock(s.mutex);
+        const auto found = std::find_if(s.pending_replies.begin(), s.pending_replies.end(),
+                                        [&](const UpstreamPendingReply& reply) {
+                                            return reply.kind == kind && reply.id == id;
+                                        });
+        if (found == s.pending_replies.end()) return false;
+        s.pending_replies.erase(found);
+        return true;
+    }
+
+    bool ClientTeleportPending() const override
+    {
+        std::lock_guard lock(s.mutex);
+        return std::any_of(s.pending_replies.begin(), s.pending_replies.end(),
+                           [](const UpstreamPendingReply& reply) {
+                               return reply.kind == UpstreamReplyKind::Teleport;
+                           });
+    }
+
+    bool NextOrphanedReply(UpstreamPendingReply& reply) override
+    {
+        std::lock_guard lock(s.mutex);
+        if (s.orphaned_replies.empty()) return false;
+        reply = s.orphaned_replies.front();
+        s.orphaned_replies.pop_front();
+        return true;
+    }
+
+    void OnPingSent(std::int64_t token, std::uint32_t end_sequence,
+                    std::int64_t sent_us) override
+    {
+        mc_proxy_latency::Sent(token, end_sequence, sent_us);
+    }
+};
+
+ProxyUpstreamBridge s_bridge;
 
 struct Reservation {
     uint32_t id = 0;
@@ -513,11 +838,13 @@ struct Reservation {
         s.phase = ClientPhase::Login;
         return nullptr;
     }
+
     bool Valid() const
     {
         std::lock_guard lock(s.mutex);
         return s.client == id;
     }
+
     bool RequestPlay() const
     {
         std::lock_guard lock(s.mutex);
@@ -526,6 +853,7 @@ struct Reservation {
         s.active.store(true);
         return true;
     }
+
     Frame TakeOutput() const
     {
         std::lock_guard lock(s.mutex);
@@ -543,6 +871,7 @@ struct Reservation {
             s.delivering_bundle = !s.delivering_bundle;
         return frame;
     }
+
     bool Submit(const Bytes& packet) const
     {
         std::lock_guard lock(s.mutex);
@@ -578,7 +907,8 @@ bool Wait(int fd, bool write, int64_t deadline)
         FD_ZERO(&fds);
         FD_SET(fd, &fds);
         timeval timeout{0, 25000};
-        const int ready = select(fd + 1, write ? nullptr : &fds, write ? &fds : nullptr, nullptr, &timeout);
+        const int ready = select(fd + 1, write ? nullptr : &fds,
+                                 write ? &fds : nullptr, nullptr, &timeout);
         if (ready > 0) return true;
         if (ready < 0 && errno != EINTR) break;
     }
@@ -590,7 +920,7 @@ void Write(int fd, const Frame& frame, int64_t deadline)
     std::size_t sent = 0;
     while (sent < frame->size && Wait(fd, true, deadline)) {
         const int n = send(fd, frame->data + sent, frame->size - sent, MSG_DONTWAIT);
-        if (n > 0) sent += n;
+        if (n > 0) sent += static_cast<std::size_t>(n);
         else if (n == 0 || !WouldBlock()) break;
     }
     if (sent != frame->size) throw std::runtime_error("client write timed out");
@@ -603,7 +933,6 @@ void Send(int fd, int id, const Bytes& payload, int compression, int64_t deadlin
 
 class Reader {
 public:
-    // Bound both complete packets and the temporary uncompressed body.
     bool Feed(uint8_t byte)
     {
         if (remaining_ > 0) {
@@ -674,7 +1003,7 @@ std::size_t SkipString(const Bytes& packet, std::size_t& offset, const std::size
 void Status(int fd, int64_t deadline)
 {
     const Bytes request = Read(fd, -1, deadline);
-    if (request != Bytes{0}) return;
+    if (request != Bytes{static_cast<uint8_t>(StatusSb::StatusRequest)}) return;
     const char* reason;
     {
         std::lock_guard lock(s.mutex);
@@ -685,17 +1014,17 @@ void Status(int fd, int64_t deadline)
     json += reason ? reason : "ready for takeover";
     json += R"("}})";
     AppendString(reply, json);
-    Send(fd, 0, reply, -1, deadline);
+    Send(fd, StatusCb::StatusResponse, reply, -1, deadline);
     const Bytes ping = Read(fd, -1, deadline);
-    if (ping.size() == 9 && ping.front() == 1)
-        Send(fd, 1, mc::CopyPayload(ping, 1, 8), -1, deadline);
+    if (ping.size() == 9 && ping.front() == StatusSb::PingRequest)
+        Send(fd, StatusCb::PongResponse, mc::CopyPayload(ping, 1, 8), -1, deadline);
 }
 
 void Reject(int fd, const char* reason, int64_t deadline)
 {
     Bytes body;
     AppendString(body, std::string(R"({"text":")") + reason + R"("})");
-    Send(fd, 0, body, -1, deadline);
+    Send(fd, LoginCb::Disconnect, body, -1, deadline);
 }
 
 void Relay(int fd, int compression, const Reservation& reservation)
@@ -723,7 +1052,7 @@ void Relay(int fd, int compression, const Reservation& reservation)
             for (int burst = 0; burst < 16 && outgoing; ++burst) {
                 const int n = send(fd, outgoing->data + sent, outgoing->size - sent, MSG_DONTWAIT);
                 if (n > 0) {
-                    sent += n;
+                    sent += static_cast<std::size_t>(n);
                     deadline = esp_timer_get_time() + 12 * kSecond;
                     if (sent < outgoing->size) break;
                     outgoing = reservation.TakeOutput();
@@ -744,25 +1073,24 @@ void Relay(int fd, int compression, const Reservation& reservation)
             continue;
         }
         for (int i = 0; i < n; ++i) {
-            if (!reader.Feed(buffer[i])) continue;
+            if (!reader.Feed(buffer[static_cast<std::size_t>(i)])) continue;
             const Bytes packet = reader.Finish(compression);
             std::size_t offset = 0;
             const int id = ReadVarInt(packet, offset);
-            if (id == 0 && !synchronized) {
-                // Only the initial position replay is a proxy-generated teleport.
+            if (id == PlaySb::AcceptTeleportation && !synchronized) {
                 if (ReadVarInt(packet, offset) == 0 && offset == packet.size())
                     synchronized = true;
                 continue;
             }
-            if (!synchronized || id < 0 || id > 65) continue;
+            if (!synchronized || id < 0 || id > PlaySb::kMaxKnownId) continue;
             switch (id) {
-            case 9:  // Chat session key belongs to the downstream account.
-            case 10: // Chunk batch receipt is handled by the bot.
-            case 13: // Keep the upstream render distance low.
-            case 15: // Reconfiguration is handled independently.
-            case 20: // The bot does not share upstream cookies.
-            case 27: // KeepAlive
-            case 43: // Player Loaded
+            case PlaySb::ChatSessionUpdate:
+            case PlaySb::ChunkBatchReceived:
+            case PlaySb::ClientInformation:
+            case PlaySb::ConfigurationAcknowledged:
+            case PlaySb::CookieResponse:
+            case PlaySb::KeepAlive:
+            case PlaySb::PlayerLoaded:
                 continue;
             default:
                 if (!reservation.Submit(packet)) return;
@@ -776,7 +1104,7 @@ void HandleClient(const int fd)
     const auto deadline = esp_timer_get_time() + 10 * kSecond;
     const Bytes handshake = Read(fd, -1, deadline);
     std::size_t offset = 0;
-    if (ReadVarInt(handshake, offset) != 0) return;
+    if (ReadVarInt(handshake, offset) != HandshakeSb::Intention) return;
     const int version = ReadVarInt(handshake, offset);
     (void)SkipString(handshake, offset, 255);
     if (handshake.size() - offset < 3) return;
@@ -791,8 +1119,10 @@ void HandleClient(const int fd)
 
     const Bytes start = Read(fd, -1, deadline);
     offset = 0;
-    if (ReadVarInt(start, offset) != 0 || !SkipString(start, offset, 16) ||
-        start.size() - offset != 16) return;
+    if (ReadVarInt(start, offset) != LoginSb::LoginStart ||
+        !SkipString(start, offset, 16) ||
+        start.size() - offset != 16)
+        return;
     if (version != mc::kProtocolVersion) {
         Reject(fd, "Use Minecraft Java 1.21.11", deadline);
         return;
@@ -807,21 +1137,22 @@ void HandleClient(const int fd)
     if (compression >= 0) {
         Bytes threshold;
         AppendVarInt(threshold, compression);
-        Send(fd, kSetCompression, threshold, -1, deadline);
+        Send(fd, LoginCb::SetCompression, threshold, -1, deadline);
     }
     Write(fd, reservation.login, deadline);
-    if (Read(fd, compression, deadline) != Bytes{3}) return;
+    if (Read(fd, compression, deadline) != Bytes{static_cast<uint8_t>(LoginSb::Acknowledged)})
+        return;
     for (const auto& frame : reservation.configuration) {
         if (!reservation.Valid()) return;
         Write(fd, frame, deadline);
     }
     reservation.configuration.clear();
     reservation.login.reset();
-    Send(fd, kConfigFinish, {}, compression, deadline);
+    Send(fd, ConfigCb::Finish, {}, compression, deadline);
     for (;;) {
         if (!reservation.Valid()) return;
         const Bytes reply = Read(fd, compression, deadline);
-        if (reply == Bytes{3}) break;
+        if (reply == Bytes{static_cast<uint8_t>(ConfigSb::Finish)}) break;
     }
     if (!reservation.RequestPlay()) return;
     ESP_LOGI(kTag, "Minecraft client entered configuration replay");
@@ -879,7 +1210,8 @@ void Start(const std::string& device_ip)
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
     if (bind(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
         listen(fd, 1) != 0) {
-        ESP_LOGE(kTag, "Unable to listen on %s:%d (errno=%d)", device_ip.c_str(), CONFIG_MC_PROXY_PORT, errno);
+        ESP_LOGE(kTag, "Unable to listen on %s:%d (errno=%d)",
+                 device_ip.c_str(), CONFIG_MC_PROXY_PORT, errno);
         close(fd);
         return;
     }
@@ -894,7 +1226,8 @@ void Start(const std::string& device_ip)
     if (!mc_proxy_latency::Start())
         ESP_LOGW(kTag, "Insufficient PSRAM for proxy latency diagnostics");
     ESP_LOGI(kTag, "Minecraft proxy listening on %s:%d, account %u",
-             device_ip.c_str(), CONFIG_MC_PROXY_PORT, static_cast<unsigned>(DefaultAccount() + 1));
+             device_ip.c_str(), CONFIG_MC_PROXY_PORT,
+             static_cast<unsigned>(DefaultAccount() + 1));
 }
 
 bool Available()
@@ -924,6 +1257,11 @@ bool ForAccount(std::size_t account)
     return Available() && account == DefaultAccount();
 }
 
+mc::IUpstreamBridge* BridgeForAccount(std::size_t account)
+{
+    return ForAccount(account) ? &s_bridge : nullptr;
+}
+
 bool GetChunkMap(std::size_t account, ChunkMap& map)
 {
     std::lock_guard lock(s.mutex);
@@ -934,7 +1272,7 @@ bool GetChunkMap(std::size_t account, ChunkMap& map)
         if (s.ChunkDistance(chunk.x, chunk.z) > mc::kViewDistance) continue;
         const int x = chunk.x - map.x + mc::kViewDistance;
         const int z = chunk.z - map.z + mc::kViewDistance;
-        map.cached[z * kMapDiameter + x] = true;
+        map.cached[static_cast<std::size_t>(z * kMapDiameter + x)] = true;
     }
     return true;
 }
@@ -958,11 +1296,10 @@ MapChunkResult ReadMapChunk(std::size_t account, uint32_t world, int32_t x,
         compression = s.compression;
     }
 
-    // Hold only this chunk alive. Inflate outside the relay mutex, in PSRAM.
     try {
         auto body = std::span<const uint8_t>(frame->data, frame->size);
         std::size_t offset = 0;
-        ReadVarInt(body, offset);  // wire length
+        ReadVarInt(body, offset); // wire length
         const int length = compression < 0 ? 0 : ReadVarInt(body, offset);
         if (length < 0 || length > CONFIG_MC_MAX_FRAME_LENGTH)
             return MapChunkResult::Invalid;
@@ -970,9 +1307,9 @@ MapChunkResult ReadMapChunk(std::size_t account, uint32_t world, int32_t x,
         std::unique_ptr<uint8_t, decltype(&free)> plain(nullptr, &free);
         if (length > 0) {
             plain.reset(static_cast<uint8_t*>(
-                heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+                heap_caps_malloc(static_cast<std::size_t>(length), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
             if (!plain) return MapChunkResult::NoMemory;
-            uLongf size = length;
+            uLongf size = static_cast<uLongf>(length);
             const int result = uncompress(plain.get(), &size, body.data(), body.size());
             if (result == Z_MEM_ERROR) return MapChunkResult::NoMemory;
             if (result != Z_OK || size != static_cast<uLongf>(length))
@@ -980,7 +1317,7 @@ MapChunkResult ReadMapChunk(std::size_t account, uint32_t world, int32_t x,
             body = {plain.get(), size};
         }
         offset = 0;
-        if (ReadVarInt(body, offset) != kChunk ||
+        if (ReadVarInt(body, offset) != PlayCb::LevelChunkWithLight ||
             !mc::DecodeChunkSlab(body.subspan(offset), y0, states))
             return MapChunkResult::Invalid;
         const std::lock_guard lock(s.mutex);
@@ -1009,275 +1346,15 @@ void UpstreamEnded()
     s.current_binding = false;
 }
 
-void FrameDropped()
-{
-    std::lock_guard lock(s.mutex);
-    s.DropClient();
-    s.replay_valid = false;
-}
-
-ObservedFrame ObserveFrame(Stage stage, int32_t compression, const Bytes& frame, int64_t arrived_us)
-{
-    ObservedFrame observed{};
-    try {
-        const Header header = Peek(frame, compression);
-        const int id = header.id;
-        observed.packet_id = id;
-        if (stage == Stage::Play && id == kChunk && header.payload_prefix.size() >= 8) {
-            observed.chunk_x = ReadInt32(header.payload_prefix, 0);
-            observed.chunk_z = ReadInt32(header.payload_prefix, 4);
-            observed.has_chunk_coords = true;
-        }
-        if (stage == Stage::Play && id == kChunk)
-            mc_proxy_transport::RecordChunk(frame.size(), arrived_us);
-        if (stage == Stage::Play && id == kPingResult && header.payload_prefix.size() == 8)
-            mc_proxy_latency::Received(mc::ReadInt64(header.payload_prefix, 0), arrived_us);
-        std::lock_guard lock(s.mutex);
-        if (!s.current_binding) return observed;
-        s.compression = compression;
-        if (stage == Stage::Login) {
-            if (id == kLoginSuccess && frame.size() <= kBootstrapPacketBytes)
-                s.login = SaveFrame(frame, true);
-            return observed;
-        }
-        if (stage == Stage::Configuration) {
-            if (id == kConfigFinish) {
-                s.config_finished = true;
-            } else if (s.replay_valid && ConfigPacket(id)) {
-                if (frame.size() + 5 > kConfigBytes - s.config_bytes ||
-                    s.configuration.size() >= 128) {
-                    s.replay_valid = false;
-                    s.configuration.clear();
-                    ESP_LOGW(kTag, "Upstream configuration exceeded proxy replay budget");
-                } else {
-                    Frame saved = SaveFrame(frame, true);
-                    s.config_bytes += saved->size;
-                    s.configuration.push_back(std::move(saved));
-                }
-            }
-            return observed;
-        }
-
-        if (id == kStartConfiguration || id == kTransfer) {
-            s.DropClient(false);
-            s.ClearConfig();
-            s.replay_valid = id == kStartConfiguration;
-            return observed;
-        }
-        if (id == 0) s.in_bundle = !s.in_bundle;
-
-        if (id == kJoinGame) {
-            if (s.phase != ClientPhase::None) s.DropClient(false);
-            s.ClearPlay();
-            if (frame.size() <= kBootstrapPacketBytes) s.join = SaveFrame(frame, true);
-        } else if (id == kRespawn) {
-            if (frame.size() <= kBootstrapPacketBytes) {
-                s.respawn = SaveFrame(frame, true);
-            } else {
-                s.replay_valid = false;
-            }
-            s.ClearChunks();
-            s.has_position = false;
-        } else if (id == kForgetChunk) {
-            s.ForgetChunk(ReadInt32(header.payload_prefix, 4), ReadInt32(header.payload_prefix, 0));
-        }
-
-        const int key = ReplayKey(header);
-        const bool cache_chunk = id == kChunk && frame.size() + 5 <= kWorldBytes;
-        if (id == kChunk && !cache_chunk)
-            s.ForgetChunk(ReadInt32(header.payload_prefix, 0), ReadInt32(header.payload_prefix, 4));
-        const bool cache_state = key >= 0 && frame.size() + 5 <= kStateBytes;
-        int32_t x = 0, z = 0;
-        if (ChunkUpdatePosition(header, x, z)) s.SaveChunkUpdate(x, z, frame);
-        const bool is_live = s.phase == ClientPhase::Play && id != 21 && id != 118;
-        if (is_live && frame.size() + 5 > kRelayBytes) {
-            ESP_LOGW(kTag, "Client detached because a frame exceeded the relay budget");
-            s.DropClient();
-        }
-        const bool needs_reply = id == kPing || id == kPosition;
-        if (needs_reply && s.phase == ClientPhase::Play && s.pending_replies.size() >= 192) {
-            ESP_LOGW(kTag, "Minecraft client has too many unanswered server packets");
-            s.DropClient();
-        }
-        if (!cache_chunk && !cache_state && (!is_live || s.phase != ClientPhase::Play)) return observed;
-        Frame saved = SaveFrame(frame, true, id == 0);
-        if (cache_chunk) {
-            s.SaveChunk(ReadInt32(header.payload_prefix, 0), ReadInt32(header.payload_prefix, 4), saved);
-        } else if (cache_state) {
-            s.SavePlayState(id, key, saved);
-        }
-        if (s.phase == ClientPhase::Play && is_live) {
-            const bool urgent = id == kPingResult && !s.in_bundle;
-            const bool pushed = urgent
-                ? (saved->size <= kRelayBytes - s.output.bytes &&
-                   s.priority_output.Push(saved, kRelayBytes - s.output.bytes, 64))
-                : (saved->size <= kRelayBytes - s.priority_output.bytes &&
-                   s.output.Push(saved, kRelayBytes - s.priority_output.bytes, 2048));
-            if (!pushed) {
-                ESP_LOGW(kTag, "Slow Minecraft client exceeded relay queue");
-                s.DropClient();
-            } else if (needs_reply) {
-                std::size_t offset = 0;
-                s.pending_replies.push_back(id == kPing
-                    ? PendingReply{ReplyKind::Pong, ReadInt32(header.payload_prefix, 0)}
-                    : PendingReply{ReplyKind::Teleport, ReadVarInt(header.payload_prefix, offset)});
-                observed.proxy_reply = true;
-                return observed;
-            }
-        }
-    } catch (const std::exception& error) {
-        ESP_LOGW(kTag, "Packet replay invalidated: %s", error.what());
-        FrameDropped();
-    }
-    return observed;
-}
-
 void TrackPosition(double x, double z)
 {
     std::lock_guard lock(s.mutex);
     s.has_position = std::isfinite(x) && std::isfinite(z) &&
                      std::abs(x) <= 3.0e7 && std::abs(z) <= 3.0e7;
     if (s.has_position) {
-        s.center_x = static_cast<int32_t>(std::floor(x / 16.0));
-        s.center_z = static_cast<int32_t>(std::floor(z / 16.0));
+        s.center_x = static_cast<std::int32_t>(std::floor(x / 16.0));
+        s.center_z = static_cast<std::int32_t>(std::floor(z / 16.0));
     }
-}
-
-bool ClientControls()
-{
-    return s.controls.load();
-}
-
-bool ClientActive()
-{
-    return s.active.load();
-}
-
-float DesiredChunksPerTick()
-{
-    std::lock_guard lock(s.mutex);
-    if (s.output.bytes >= 256 * 1024) return 0.5F;
-    if (s.output.bytes >= 96 * 1024) return 2.0F;
-    return 25.0F;
-}
-
-bool ReplayRequested()
-{
-    std::lock_guard lock(s.mutex);
-    return s.phase == ClientPhase::Replay && !s.in_bundle;
-}
-
-void BeginPlay(const Position& position)
-{
-    std::lock_guard lock(s.mutex);
-    if (s.phase != ClientPhase::Replay || s.in_bundle) return;
-    if (s.ReplayUnavailable() || !std::isfinite(position.y) ||
-        !std::isfinite(position.yaw) || !std::isfinite(position.pitch)) {
-        s.DropClient();
-        return;
-    }
-    const int32_t cx = s.center_x;
-    const int32_t cz = s.center_z;
-    try {
-        const int compression = s.compression;
-        auto append = [&](int id, const Bytes& payload = {}) {
-            s.replay.push_back(SaveFrame(WireBody(id, payload, compression), true));
-        };
-        s.replay.push_back(s.join);
-        if (s.respawn) s.replay.push_back(s.respawn);
-        for (const auto& entry : s.play_state) s.replay.push_back(entry.frame);
-        Bytes radius;
-        AppendVarInt(radius, kClientChunkRadius);
-        append(kChunkRadius, radius);
-        Bytes center;
-        AppendVarInt(center, cx);
-        AppendVarInt(center, cz);
-        append(kChunkCenter, center);
-        Bytes spawn;
-        AppendVarInt(spawn, 0); // Synthetic teleport ID, acknowledged locally.
-        AppendDouble(spawn, position.x);
-        AppendDouble(spawn, position.y);
-        AppendDouble(spawn, position.z);
-        for (int axis = 0; axis < 3; ++axis) AppendDouble(spawn, 0.0);
-        AppendFloat(spawn, position.yaw);
-        AppendFloat(spawn, position.pitch);
-        AppendInt32(spawn, 0); // Absolute axes.
-        append(kPosition, spawn);
-        Bytes loading{13}; // Begin waiting for level chunks.
-        AppendFloat(loading, 0.0F);
-        append(kGameEvent, loading);
-        append(kChunkBatchStart);
-        auto dist = [&](const Chunk& chunk) {
-            return std::max(std::llabs(static_cast<int64_t>(chunk.x) - cx),
-                            std::llabs(static_cast<int64_t>(chunk.z) - cz));
-        };
-        std::vector<const Chunk*> ordered;
-        ordered.reserve(s.chunks.size());
-        for (const auto& chunk : s.chunks) {
-            if (dist(chunk) <= kReplayRadius)
-                ordered.push_back(&chunk);
-        }
-        std::stable_sort(ordered.begin(), ordered.end(), [&](const Chunk* a, const Chunk* b) {
-            return dist(*a) < dist(*b);
-        });
-        for (const Chunk* chunk : ordered)
-            s.replay.push_back(chunk->frame);
-        const int32_t count = static_cast<int32_t>(ordered.size());
-        Bytes batch;
-        AppendVarInt(batch, count);
-        append(kChunkBatchFinish, batch);
-        for (const Chunk* chunk : ordered) {
-            s.replay.insert(s.replay.end(), chunk->updates.begin(), chunk->updates.end());
-        }
-        s.phase = ClientPhase::Play;
-        s.controls.store(true);
-        ESP_LOGI(kTag, "Replaying %" PRId32 " chunks to Minecraft client", count);
-    } catch (const std::exception& error) {
-        ESP_LOGW(kTag, "Unable to replay Minecraft state: %s", error.what());
-        s.DropClient();
-    }
-}
-
-bool NextClientPacket(Bytes& packet)
-{
-    std::lock_guard lock(s.mutex);
-    Frame frame = s.input.Pop();
-    if (!frame) return false;
-    try {
-        packet.assign(frame->data, frame->data + frame->size);
-    } catch (const std::bad_alloc&) {
-        s.DropClient();
-        return false;
-    }
-    return true;
-}
-
-bool AcceptClientReply(ReplyKind kind, int32_t id)
-{
-    std::lock_guard lock(s.mutex);
-    const auto found = std::find_if(s.pending_replies.begin(), s.pending_replies.end(), [&](const PendingReply& reply) {
-        return reply.kind == kind && reply.id == id;
-    });
-    if (found == s.pending_replies.end()) return false;
-    s.pending_replies.erase(found);
-    return true;
-}
-
-bool ClientTeleportPending()
-{
-    std::lock_guard lock(s.mutex);
-    return std::any_of(s.pending_replies.begin(), s.pending_replies.end(), [](const PendingReply& reply) {
-        return reply.kind == ReplyKind::Teleport;
-    });
-}
-
-bool NextOrphanedReply(PendingReply& reply)
-{
-    std::lock_guard lock(s.mutex);
-    if (s.orphaned_replies.empty()) return false;
-    reply = s.orphaned_replies.front();
-    s.orphaned_replies.pop_front();
-    return true;
 }
 
 } // namespace mc_proxy

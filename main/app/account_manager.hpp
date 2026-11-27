@@ -1,4 +1,5 @@
 #pragma once
+// account_manager.hpp ── 多账号 NVS 配置管理、服务器切换历史与连接任务调度
 
 #include <cstddef>
 #include <cstdint>
@@ -6,10 +7,12 @@
 #include <string>
 #include <vector>
 
+#include "app/app_limits.hpp"
+
 namespace account_manager {
 
-inline constexpr std::size_t kMaxAccounts = 2;
-inline constexpr std::size_t kMaxHostLength = 253;
+inline constexpr std::size_t kMaxAccounts = app::kMaxAccounts;
+inline constexpr std::size_t kMaxHostLength = app::kMaxHostLength;
 
 struct ServerConfig {
     std::string host;

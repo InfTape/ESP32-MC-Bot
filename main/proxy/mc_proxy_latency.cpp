@@ -1,4 +1,4 @@
-#include "mc_proxy_latency.hpp"
+#include "proxy/mc_proxy_latency.hpp"
 #include "sdkconfig.h"
 
 #if CONFIG_MC_PROXY_ENABLE
@@ -9,7 +9,7 @@
 #include <new>
 
 #include "esp_heap_caps.h"
-#include "mc_proxy_transport.hpp"
+#include "proxy/mc_proxy_transport.hpp"
 
 namespace mc_proxy_latency {
 namespace {

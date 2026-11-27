@@ -28,7 +28,8 @@ for (let i = 1; i < blocks.length; ++i) {
 }
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const mainDir = path.join(repoRoot, "main");
+const generatedDir = path.join(repoRoot, "main", "generated");
+fs.mkdirSync(generatedDir, { recursive: true });
 const quote = (value) => JSON.stringify(value);
 const wrap = (values, perLine, indent = "    ") => {
   const lines = [];
@@ -72,7 +73,7 @@ const mapFile = `// block_map.js ── 方块状态区间起点 → 方块名(�
 const BLOCK_MAP=${JSON.stringify(blockMap)};
 `;
 
-fs.writeFileSync(path.join(mainDir, "item_names.inc"), itemFile);
-fs.writeFileSync(path.join(mainDir, "block_states.inc"), blockFile);
-fs.writeFileSync(path.join(mainDir, "block_map.js"), mapFile);
+fs.writeFileSync(path.join(generatedDir, "item_names.inc"), itemFile);
+fs.writeFileSync(path.join(generatedDir, "block_states.inc"), blockFile);
+fs.writeFileSync(path.join(generatedDir, "block_map.js"), mapFile);
 console.log(`generated ${items.length} items, ${blocks.length} blocks, max state ${maxState}`);

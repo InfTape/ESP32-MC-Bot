@@ -10,5 +10,5 @@ project(mc_afk_esp32s3)
 if(CONFIG_MC_PROXY_ENABLE)
     idf_component_get_property(lwip_lib lwip COMPONENT_LIB)
     target_compile_definitions(${lwip_lib} PRIVATE
-        "ESP_IDF_LWIP_HOOK_FILENAME=\"${CMAKE_CURRENT_SOURCE_DIR}/main/mc_proxy_lwip_hook.h\"")
+        "ESP_IDF_LWIP_HOOK_FILENAME=\"${CMAKE_CURRENT_SOURCE_DIR}/main/proxy/mc_proxy_lwip_hook.h\"")
 endif()

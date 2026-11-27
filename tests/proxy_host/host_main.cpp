@@ -1,12 +1,14 @@
-#include "mc_proxy.hpp"
-#include "mc_proxy_latency.hpp"
-#include "mc_proxy_tcp_timing.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <thread>
+
+#include "protocol/mc_connection.hpp"
+#include "proxy/mc_proxy.hpp"
+#include "proxy/mc_proxy_latency.hpp"
+#include "proxy/mc_proxy_tcp_timing.hpp"
 
 int fixture_proxy_port;
 
@@ -16,7 +18,7 @@ static void check_tcp_timing()
     timing.Reset(0xfffffff0U);
     timing.ObserveAck(0xfffffff8U, 10, 1100);
     timing.ObserveAck(8, 10, 1230);
-    timing.ObserveAck(20, 10, 1240); // Beyond the bytes actually sent.
+    timing.ObserveAck(20, 10, 1240);
     assert(timing.Read(0xfffffff4U, 1000, 2000).ack_us == 100);
     assert(timing.Read(0, 1000, 2000).ack_us == 230);
     assert(timing.Read(10, 1000, 2000).ack_us == -1);
@@ -31,12 +33,12 @@ static void check_tcp_timing()
 
     timing.Reset(100);
     timing.ObserveAck(110, 110, 29000);
-    timing.ObserveData(100, 100, 100, 4096, 48000); // Before the first complete bucket.
+    timing.ObserveData(100, 100, 100, 4096, 48000);
     timing.ObserveData(200, 200, 200, 4096, 50001);
     timing.ObserveData(400, 400, 400, 4096, 52000);
     timing.ObserveData(800, 50, 800, 4096, 70000);
     timing.ObserveData(850, 100, 850, 4096, 125000);
-    timing.ObserveData(950, 50, 950, 4096, 175500); // After the last complete bucket.
+    timing.ObserveData(950, 50, 950, 4096, 175500);
     timing.ObserveChunk(3050, 53999);
     timing.ObserveChunk(1999, 135000);
     timing.ObserveChunk(450, 175100);
@@ -87,7 +89,7 @@ static void check_default_binding()
 
     mc_proxy::SetDefaultAccount(1);
     assert(mc_proxy::ForAccount(1) && !mc_proxy::ForAccount(0));
-    mc_proxy::TrackPosition(64, 32); // The previous account can still be winding down.
+    mc_proxy::TrackPosition(64, 32);
     mc_proxy::ChunkMap next{};
     assert(!mc_proxy::GetChunkMap(0, next) && !mc_proxy::GetChunkMap(1, next));
     mc_proxy::UpstreamEnded();
@@ -101,14 +103,15 @@ static void check_default_binding()
     mc_proxy::SetDefaultAccount(0);
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv)
+{
     if (argc != 3) return 2;
     check_tcp_timing();
     fixture_proxy_port = std::atoi(argv[2]);
     mc_proxy::Start("127.0.0.1");
     check_default_binding();
     try {
-        mc::MinecraftConnection upstream(mc_proxy::ForAccount(0));
+        mc::MinecraftConnection upstream(mc_proxy::BridgeForAccount(0), 0);
         upstream.Connect("127.0.0.1", std::atoi(argv[1]), "FixtureBot");
         const volatile bool running = true;
         std::thread worker([&] {
